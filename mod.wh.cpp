@@ -9,7 +9,7 @@
 // @homepage        https://m417z.com/
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lcomctl32 -lole32 -loleaut32 -lshlwapi -lversion
+// @compilerOptions -lcomctl32 -lole32 -loleaut32 -lshlwapi -lversion -ldwmapi -lgdi32 -luuid
 // ==/WindhawkMod==
 
 // Source code is published under The GNU General Public License v3.0.
@@ -108,6 +108,23 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
   $options:
   - regular: Disable grouping unless excluded
   - inverse: "Inverse: Only disable grouping if excluded"
+- windowGroups: true
+  $name: Window groups
+  $description: >-
+    Chrome-like groups of taskbar buttons. Ctrl+click buttons to select
+    windows, then release Ctrl to create a group with an optional name and
+    color. Each group gets a header button: clicking it expands the group and
+    collapses the other groups. Collapsed windows stay open, only their taskbar
+    buttons are hidden.
+- windowGroupsRightClickMenu: always
+  $name: Window groups right-click menu
+  $description: >-
+    A menu with group options shown when right-clicking a taskbar button. The
+    regular jump list is available as an item of this menu.
+  $options:
+  - always: On right-click
+  - ctrl: On Ctrl+right-click only
+  - never: Never
 - oldTaskbarOnWin11: false
   $name: Customize the old taskbar on Windows 11
   $description: >-
@@ -158,6 +175,12 @@ enum class GroupingMode {
     inverse,
 };
 
+enum class WindowGroupsMenuMode {
+    always,
+    ctrl,
+    never,
+};
+
 struct {
     PinnedItemsMode pinnedItemsMode;
     PlaceUngroupedItemsTogetherMode placeUngroupedItemsTogether;
@@ -167,6 +190,8 @@ struct {
     std::vector<std::wstring> customGroupNames;
     std::unordered_map<std::wstring, int> customGroupProgramItems;
     GroupingMode groupingMode;
+    bool windowGroups;
+    WindowGroupsMenuMode windowGroupsRightClickMenu;
     bool oldTaskbarOnWin11;
 } g_settings;
 
@@ -2246,6 +2271,18 @@ void LoadSettings() {
         g_settings.groupingMode = GroupingMode::inverse;
     }
     Wh_FreeStringSetting(groupingMode);
+
+    g_settings.windowGroups = Wh_GetIntSetting(L"windowGroups");
+
+    PCWSTR windowGroupsRightClickMenu =
+        Wh_GetStringSetting(L"windowGroupsRightClickMenu");
+    g_settings.windowGroupsRightClickMenu = WindowGroupsMenuMode::always;
+    if (wcscmp(windowGroupsRightClickMenu, L"ctrl") == 0) {
+        g_settings.windowGroupsRightClickMenu = WindowGroupsMenuMode::ctrl;
+    } else if (wcscmp(windowGroupsRightClickMenu, L"never") == 0) {
+        g_settings.windowGroupsRightClickMenu = WindowGroupsMenuMode::never;
+    }
+    Wh_FreeStringSetting(windowGroupsRightClickMenu);
 
     g_settings.oldTaskbarOnWin11 = Wh_GetIntSetting(L"oldTaskbarOnWin11");
 }
