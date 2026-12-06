@@ -222,6 +222,17 @@ bool IsWindowGroupAppId(PCWSTR appId) {
                             kWindowGroupAppIdPrefixLen) == 0;
 }
 
+namespace WindowGroups {
+bool OnTaskbarContextMenu(PVOID taskList,
+                          PVOID taskGroup,
+                          PVOID taskItem,
+                          bool param3);
+bool OnTaskbandMessage(UINT uMsg, WPARAM wParam, LPARAM lParam);
+}  // namespace WindowGroups
+
+// Set while showing the jump list chosen from the window groups menu.
+thread_local bool g_bypassWindowGroupsMenu;
+
 WinVersion g_winVersion;
 
 std::atomic<bool> g_initialized;
@@ -619,6 +630,10 @@ LRESULT WINAPI CTaskBand_v_WndProc_Hook(void* pThis,
                                         WPARAM wParam,
                                         LPARAM lParam) {
     LRESULT ret;
+
+    if (WindowGroups::OnTaskbandMessage(Msg, wParam, lParam)) {
+        return 0;
+    }
 
     // Calls CTaskBand::_HandleWindowResolved.
     if (Msg == 0x44A) {
@@ -1066,6 +1081,12 @@ HRESULT WINAPI CTaskListWnd_ShowJumpView_Hook(PVOID pThis,
                                               PVOID taskItem,
                                               bool param3) {
     Wh_Log(L">");
+
+    if (!g_bypassWindowGroupsMenu &&
+        WindowGroups::OnTaskbarContextMenu(pThis, taskGroup, taskItem,
+                                           param3)) {
+        return S_OK;
+    }
 
     g_inShowJumpView = true;
     HRESULT ret =
@@ -1834,6 +1855,8 @@ enum : UINT {
     kMsgHeaderClick = WM_APP + 0x100,
     // lParam: std::vector<HWND>* of windows to select or unselect.
     kMsgSelect,
+    // lParam: ContextMenuRequest*.
+    kMsgContextMenu,
     kMsgQuit,
 };
 
@@ -1904,6 +1927,32 @@ HWND g_activateAfterQueue;
 DWORD g_lastToggleTick;
 // Windows selected with Ctrl+click.
 std::vector<HWND> g_selection;
+bool g_inContextMenu;
+
+// A right-click on a taskbar button, passed from the taskbar thread to the
+// window groups thread and back.
+struct ContextMenuRequest {
+    std::vector<HWND> windows;
+    HWND header = nullptr;
+    HWND taskbandWnd = nullptr;
+    PVOID taskList = nullptr;
+    IUnknown* taskGroup = nullptr;
+    IUnknown* taskItem = nullptr;
+    bool param3 = false;
+    bool showJumpView = false;
+
+    ~ContextMenuRequest() {
+        if (taskGroup) {
+            taskGroup->Release();
+        }
+        if (taskItem) {
+            taskItem->Release();
+        }
+    }
+};
+
+// Posted to the taskband window with a ContextMenuRequest* as lParam.
+UINT g_taskbandMsg;
 
 bool IsHeaderWindow(HWND hWnd) {
     WCHAR className[64];
@@ -3045,7 +3094,7 @@ void ShowPopup(Group* group, std::vector<HWND> windows) {
 }
 
 void OnCtrlReleaseTimer() {
-    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) {
+    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) || g_inContextMenu) {
         return;
     }
 
@@ -3053,6 +3102,168 @@ void OnCtrlReleaseTimer() {
 
     if (!g_selection.empty() && !g_popup) {
         ShowPopup(nullptr, g_selection);
+    }
+}
+
+////////////////////////////////////////
+// Right-click menu.
+
+void ShowContextMenu(ContextMenuRequest* request) {
+    enum {
+        kCmdNewGroup = 1,
+        kCmdRemove,
+        kCmdJumpList,
+        kCmdToggle,
+        kCmdEdit,
+        kCmdUngroup,
+        kCmdAddToGroupFirst = 100,
+    };
+
+    HMENU menu = CreatePopupMenu();
+    HMENU addToGroupMenu = nullptr;
+
+    Group* headerGroup = request->header ? GroupFromHeader(request->header)
+                                         : nullptr;
+    std::vector<HWND> targets;
+    std::vector<Group*> addToGroups;
+
+    if (headerGroup) {
+        AppendMenu(menu, MF_STRING, kCmdToggle,
+                   headerGroup == g_expanded ? L"Collapse group"
+                                             : L"Expand group");
+        AppendMenu(menu, MF_STRING, kCmdEdit, L"Edit group...");
+        AppendMenu(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenu(menu, MF_STRING, kCmdUngroup, L"Ungroup");
+    } else {
+        // Act on the selection if the clicked button is part of it.
+        bool inSelection = std::any_of(
+            request->windows.begin(), request->windows.end(), [](HWND hWnd) {
+                return std::find(g_selection.begin(), g_selection.end(),
+                                 hWnd) != g_selection.end();
+            });
+        targets = FilterGroupableWindows(inSelection ? g_selection
+                                                     : request->windows);
+
+        std::wstring newGroupText =
+            targets.size() == 1
+                ? std::wstring(L"Add to new group")
+                : L"Add " + std::to_wstring(targets.size()) +
+                      L" windows to new group";
+        AppendMenu(menu, MF_STRING, kCmdNewGroup, newGroupText.c_str());
+
+        for (const auto& group : g_groups) {
+            bool containsAll = std::all_of(
+                targets.begin(), targets.end(), [&group](HWND hWnd) {
+                    return GroupOfWindow(hWnd) == group.get();
+                });
+            if (!containsAll) {
+                addToGroups.push_back(group.get());
+            }
+        }
+
+        if (!addToGroups.empty()) {
+            addToGroupMenu = CreatePopupMenu();
+            for (size_t i = 0; i < addToGroups.size(); i++) {
+                Group* g = addToGroups[i];
+                std::wstring text = GroupDisplayName(g) + L"\t" +
+                                    kColors[g->colorIndex].name;
+                AppendMenu(addToGroupMenu, MF_STRING, kCmdAddToGroupFirst + i,
+                           text.c_str());
+            }
+            AppendMenu(menu, MF_POPUP,
+                       reinterpret_cast<UINT_PTR>(addToGroupMenu),
+                       L"Add to group");
+        }
+
+        bool anyGrouped =
+            std::any_of(targets.begin(), targets.end(),
+                        [](HWND hWnd) { return GroupOfWindow(hWnd); });
+        if (anyGrouped) {
+            AppendMenu(menu, MF_STRING, kCmdRemove, L"Remove from group");
+        }
+
+        AppendMenu(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenu(menu, MF_STRING, kCmdJumpList, L"Show jump list");
+    }
+
+    POINT pt;
+    GetCursorPos(&pt);
+
+    // Required for the menu to close when clicking elsewhere.
+    SetForegroundWindow(g_msgWndLocal);
+
+    g_inContextMenu = true;
+    int cmd = TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y,
+        g_msgWndLocal, nullptr);
+    g_inContextMenu = false;
+
+    PostMessage(g_msgWndLocal, WM_NULL, 0, 0);
+    DestroyMenu(menu);  // Also destroys the submenu.
+
+    // Groups might have changed while the menu was shown.
+    if (headerGroup && !IsValidGroup(headerGroup)) {
+        headerGroup = nullptr;
+    }
+
+    switch (cmd) {
+        case 0:
+            break;
+
+        case kCmdNewGroup:
+            ShowPopup(nullptr, targets);
+            break;
+
+        case kCmdRemove:
+            for (HWND hWnd : targets) {
+                RemoveWindowFromGroup(hWnd);
+            }
+            ClearSelection();
+            break;
+
+        case kCmdJumpList:
+            request->showJumpView = true;
+            break;
+
+        case kCmdToggle:
+            if (headerGroup) {
+                ToggleGroup(headerGroup);
+            }
+            break;
+
+        case kCmdEdit:
+            if (headerGroup) {
+                ShowPopup(headerGroup, {});
+            }
+            break;
+
+        case kCmdUngroup:
+            if (headerGroup) {
+                DestroyGroup(headerGroup);
+            }
+            break;
+
+        default:
+            if (cmd >= kCmdAddToGroupFirst &&
+                cmd < kCmdAddToGroupFirst + (int)addToGroups.size()) {
+                Group* g = addToGroups[cmd - kCmdAddToGroupFirst];
+                if (IsValidGroup(g)) {
+                    ClearSelection();
+                    AddWindowsToGroup(g, targets);
+                }
+            }
+            break;
+    }
+}
+
+void OnContextMenuRequest(ContextMenuRequest* request) {
+    ShowContextMenu(request);
+
+    // Back to the taskbar thread, which shows the jump list if it was chosen
+    // and releases the task group and item.
+    if (!PostMessage(request->taskbandWnd, g_taskbandMsg, 0,
+                     reinterpret_cast<LPARAM>(request))) {
+        delete request;
     }
 }
 
@@ -3150,6 +3361,10 @@ LRESULT CALLBACK HeaderWndProc(HWND hWnd,
 void Shutdown(HWND hWnd) {
     g_msgWnd = nullptr;
 
+    if (g_inContextMenu) {
+        EndMenu();
+    }
+
     ClosePopup();
     ClearSelection();
 
@@ -3199,6 +3414,11 @@ LRESULT CALLBACK MsgWndProc(HWND hWnd,
             ToggleSelection(*windows);
             return 0;
         }
+
+        case kMsgContextMenu:
+            OnContextMenuRequest(
+                reinterpret_cast<ContextMenuRequest*>(lParam));
+            return 0;
 
         case kMsgQuit:
             Shutdown(hWnd);
@@ -3322,6 +3542,8 @@ void Start() {
                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                       reinterpret_cast<PCWSTR>(&Start), &g_hInstance);
 
+    g_taskbandMsg = RegisterWindowMessage(L"Windhawk_WindowGroupTaskband");
+
     HANDLE readyEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     g_thread = CreateThread(nullptr, 0, ThreadProc, readyEvent, 0, nullptr);
     if (g_thread) {
@@ -3382,6 +3604,106 @@ bool OnTaskbarClick(PVOID taskGroup, PVOID taskItem) {
                      reinterpret_cast<LPARAM>(selected))) {
         delete selected;
         return false;
+    }
+
+    return true;
+}
+
+HWND GetTaskbandWindow() {
+    static HWND taskbandWnd;
+    if (taskbandWnd && IsWindow(taskbandWnd)) {
+        return taskbandWnd;
+    }
+
+    HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+    taskbandWnd =
+        hTaskbarWnd ? (HWND)GetProp(hTaskbarWnd, L"TaskbandHWND") : nullptr;
+    return taskbandWnd;
+}
+
+// Called from the taskbar thread before showing a jump list. Returns true if
+// the window groups menu is shown instead.
+bool OnTaskbarContextMenu(PVOID taskList,
+                          PVOID taskGroup,
+                          PVOID taskItem,
+                          bool param3) {
+    HWND msgWnd = g_msgWnd;
+    if (!msgWnd || !g_taskbandMsg) {
+        return false;
+    }
+
+    std::vector<HWND> windows = GetTaskbarButtonWindows(taskGroup, taskItem);
+    if (windows.empty()) {
+        return false;
+    }
+
+    HWND header = nullptr;
+    for (HWND hWnd : windows) {
+        if (IsHeaderWindow(hWnd)) {
+            header = hWnd;
+            break;
+        }
+    }
+
+    // Headers have no useful jump list, always show the menu for them.
+    if (!header) {
+        switch (g_settings.windowGroupsRightClickMenu) {
+            case WindowGroupsMenuMode::always:
+                break;
+            case WindowGroupsMenuMode::ctrl:
+                if (GetKeyState(VK_CONTROL) >= 0) {
+                    return false;
+                }
+                break;
+            case WindowGroupsMenuMode::never:
+                return false;
+        }
+    }
+
+    HWND taskbandWnd = GetTaskbandWindow();
+    if (!taskbandWnd) {
+        return false;
+    }
+
+    auto* request = new ContextMenuRequest();
+    request->windows = std::move(windows);
+    request->header = header;
+    request->taskbandWnd = taskbandWnd;
+    request->taskList = taskList;
+    request->taskGroup = static_cast<IUnknown*>(taskGroup);
+    request->taskItem = static_cast<IUnknown*>(taskItem);
+    request->param3 = param3;
+
+    if (request->taskGroup) {
+        request->taskGroup->AddRef();
+    }
+    if (request->taskItem) {
+        request->taskItem->AddRef();
+    }
+
+    if (!PostMessage(msgWnd, kMsgContextMenu, 0,
+                     reinterpret_cast<LPARAM>(request))) {
+        delete request;
+        return false;
+    }
+
+    return true;
+}
+
+// Called from the taskband window procedure on the taskbar thread.
+bool OnTaskbandMessage(UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (!g_taskbandMsg || uMsg != g_taskbandMsg) {
+        return false;
+    }
+
+    std::unique_ptr<ContextMenuRequest> request(
+        reinterpret_cast<ContextMenuRequest*>(lParam));
+
+    if (request->showJumpView) {
+        g_bypassWindowGroupsMenu = true;
+        CTaskListWnd_ShowJumpView_Hook(request->taskList, request->taskGroup,
+                                       request->taskItem, request->param3);
+        g_bypassWindowGroupsMenu = false;
     }
 
     return true;
