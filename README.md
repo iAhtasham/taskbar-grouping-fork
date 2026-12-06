@@ -146,7 +146,7 @@ inside Explorer:
   own taskbar button, and pinning it is disabled.
 - It's kept minimized at -32000, -32000, so it's never visible.
 - Its icon is drawn at runtime: an anti-aliased rounded square in the group's
-  color, with the first letter of the group name.
+  color, like the color chip of a Chrome tab group.
 - Its hover preview is a custom drawn thumbnail (`DwmSetIconicThumbnail`)
   listing the group name and window titles. Peek (the live preview of the
   window) is disabled for it.

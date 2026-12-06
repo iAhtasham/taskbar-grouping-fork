@@ -2266,7 +2266,9 @@ void OnAddTabTimer() {
 ////////////////////////////////////////
 // Header windows.
 
-HICON CreateGroupIcon(int size, COLORREF color, WCHAR letter) {
+// A rounded square in the group's color, like the color chip of a Chrome tab
+// group.
+HICON CreateGroupIcon(int size, COLORREF color) {
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = size;
@@ -2275,58 +2277,24 @@ HICON CreateGroupIcon(int size, COLORREF color, WCHAR letter) {
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
-    HDC hdc = CreateCompatibleDC(nullptr);
-    if (!hdc) {
-        return nullptr;
-    }
-
-    // The letter, white on black, used as a coverage mask.
-    void* textBits = nullptr;
-    HBITMAP textBitmap =
-        CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &textBits, nullptr, 0);
     void* colorBits = nullptr;
     HBITMAP colorBitmap =
-        CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &colorBits, nullptr, 0);
+        CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &colorBits, nullptr, 0);
     std::vector<BYTE> maskBits(((size + 15) / 16 * 2) * size, 0);
     HBITMAP maskBitmap = CreateBitmap(size, size, 1, 1, maskBits.data());
 
     HICON icon = nullptr;
 
-    if (textBitmap && colorBitmap && maskBitmap) {
-        memset(textBits, 0, size * size * 4);
-
-        if (letter) {
-            HGDIOBJ oldBitmap = SelectObject(hdc, textBitmap);
-            HFONT font = CreateFont(-size * 11 / 20, 0, 0, 0, FW_BOLD, FALSE,
-                                    FALSE, FALSE, DEFAULT_CHARSET,
-                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                    ANTIALIASED_QUALITY, DEFAULT_PITCH,
-                                    L"Segoe UI");
-            HGDIOBJ oldFont = SelectObject(hdc, font);
-            SetTextColor(hdc, RGB(255, 255, 255));
-            SetBkMode(hdc, TRANSPARENT);
-            RECT rc{0, 0, size, size};
-            DrawText(hdc, &letter, 1, &rc,
-                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(hdc, oldFont);
-            DeleteObject(font);
-            SelectObject(hdc, oldBitmap);
-            GdiFlush();
-        }
-
+    if (colorBitmap && maskBitmap) {
         double r = GetRValue(color);
         double g = GetGValue(color);
         double b = GetBValue(color);
-        double luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-        double fg = luminance > 0.6 ? 0x20 : 0xFF;
 
-        // A rounded square, like the color chip of a Chrome tab group.
         double margin = size / 8.0;
         double radius = size / 4.0;
         double halfSide = (size - 2 * margin) / 2;
         double center = size / 2.0;
 
-        auto* src = static_cast<const BYTE*>(textBits);
         auto* dst = static_cast<BYTE*>(colorBits);
         for (int y = 0; y < size; y++) {
             for (int x = 0; x < size; x++) {
@@ -2336,11 +2304,11 @@ HICON CreateGroupIcon(int size, COLORREF color, WCHAR letter) {
                               std::min(std::max(qx, qy), 0.0) - radius;
                 double alpha = std::clamp(0.5 - dist, 0.0, 1.0);
 
+                // Premultiplied alpha.
                 int i = (y * size + x) * 4;
-                double t = src[i + 1] / 255.0;
-                dst[i + 0] = (BYTE)((b + (fg - b) * t) * alpha);
-                dst[i + 1] = (BYTE)((g + (fg - g) * t) * alpha);
-                dst[i + 2] = (BYTE)((r + (fg - r) * t) * alpha);
+                dst[i + 0] = (BYTE)(b * alpha);
+                dst[i + 1] = (BYTE)(g * alpha);
+                dst[i + 2] = (BYTE)(r * alpha);
                 dst[i + 3] = (BYTE)(255 * alpha);
             }
         }
@@ -2349,16 +2317,12 @@ HICON CreateGroupIcon(int size, COLORREF color, WCHAR letter) {
         icon = CreateIconIndirect(&iconInfo);
     }
 
-    if (textBitmap) {
-        DeleteObject(textBitmap);
-    }
     if (colorBitmap) {
         DeleteObject(colorBitmap);
     }
     if (maskBitmap) {
         DeleteObject(maskBitmap);
     }
-    DeleteDC(hdc);
 
     return icon;
 }
@@ -2370,12 +2334,11 @@ void UpdateHeaderIcon(Group* g) {
 
     UINT dpi = GetDpiForSystem();
     COLORREF color = kColors[g->colorIndex].color;
-    WCHAR letter = g->title.empty() ? L'\0' : towupper(g->title[0]);
 
     HICON iconBig = CreateGroupIcon(
-        GetSystemMetricsForDpi(SM_CXICON, dpi), color, letter);
+        GetSystemMetricsForDpi(SM_CXICON, dpi), color);
     HICON iconSmall = CreateGroupIcon(
-        GetSystemMetricsForDpi(SM_CXSMICON, dpi), color, letter);
+        GetSystemMetricsForDpi(SM_CXSMICON, dpi), color);
 
     SendMessage(g->header, WM_SETICON, ICON_BIG, (LPARAM)iconBig);
     SendMessage(g->header, WM_SETICON, ICON_SMALL, (LPARAM)iconSmall);
