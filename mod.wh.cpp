@@ -48,6 +48,8 @@ project together and only show the project you're working on:
 * Ctrl+click a header to rename the group or change its color, or to add the
   selected windows to it, or to ungroup. Closing the header
   (right-click > Close window) also ungroups.
+* **Drag** a button right after a group's header or between its windows to add
+  it to the group. Drag a window away from its group to remove it.
 * Switching to a window of a collapsed group, e.g. with Alt+Tab, expands it.
 
 Groups are kept in memory, and are lost when Explorer restarts.
@@ -227,6 +229,15 @@ bool IsWindowGroupAppId(PCWSTR appId) {
 // Returns the index at which the taskbar button being created must be inserted
 // to keep window groups in place, or -1 for the default position.
 int GetWindowGroupInsertIndex(HDPA hdpa);
+
+// The DPAs which hold the button groups of each taskbar, in visual order.
+std::mutex g_taskBtnGroupDpasMutex;
+std::unordered_set<HDPA> g_taskBtnGroupDpas;
+
+// Set while the taskbar moves a button, e.g. when it's dragged.
+thread_local int g_taskBtnGroupMoveDepth;
+thread_local HDPA g_taskBtnGroupMoveDpa;
+thread_local void* g_taskBtnGroupMoved;
 
 WinVersion g_winVersion;
 
@@ -1227,6 +1238,11 @@ int FindPinnedTaskBtnGroupIndexForSuffixed(HDPA hdpa, PVOID taskBtnGroup) {
 using DPA_InsertPtr_t = decltype(&DPA_InsertPtr);
 DPA_InsertPtr_t DPA_InsertPtr_Original;
 int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
+    if (g_taskBtnGroupMoveDepth > 0 && p) {
+        g_taskBtnGroupMoveDpa = hdpa;
+        g_taskBtnGroupMoved = p;
+    }
+
     if (g_doingPinnedItemSwapThreadId == GetCurrentThreadId()) {
         Wh_Log(L">");
 
@@ -1266,6 +1282,11 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
     g_cTaskListWnd__CreateTBGroup_ThreadId = 0;
 
     Wh_Log(L"> i=%d, count=%d", i, DPA_GetPtrCount(hdpa));
+
+    {
+        std::lock_guard lock(g_taskBtnGroupDpasMutex);
+        g_taskBtnGroupDpas.insert(hdpa);
+    }
 
     if (int groupIndex = GetWindowGroupInsertIndex(hdpa); groupIndex != -1) {
         Wh_Log(L"Window group insert index: %d", groupIndex);
@@ -1342,6 +1363,17 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
     }
 
     return DPA_InsertPtr_Original(hdpa, i, p);
+}
+
+using DPA_Destroy_t = decltype(&DPA_Destroy);
+DPA_Destroy_t DPA_Destroy_Original;
+BOOL WINAPI DPA_Destroy_Hook(HDPA hdpa) {
+    {
+        std::lock_guard lock(g_taskBtnGroupDpasMutex);
+        g_taskBtnGroupDpas.erase(hdpa);
+    }
+
+    return DPA_Destroy_Original(hdpa);
 }
 
 using DPA_DeletePtr_t = decltype(&DPA_DeletePtr);
@@ -1931,6 +1963,8 @@ enum : UINT {
     kMsgHeaderClick = WM_APP + 0x100,
     // lParam: std::vector<HWND>* of windows to select or unselect.
     kMsgSelect,
+    // lParam: ButtonMove*.
+    kMsgButtonMove,
     kMsgQuit,
 };
 
@@ -1946,6 +1980,7 @@ enum : UINT_PTR {
     kTimerRehide,
     kTimerCtrlRelease,
     kTimerDestroyHeaders,
+    kTimerDragEnd,
 };
 
 struct GroupColor {
@@ -2004,6 +2039,16 @@ DWORD g_lastToggleTick;
 std::vector<HWND> g_selection;
 // Headers of destroyed groups, kept until the buttons replacing them appear.
 std::vector<HWND> g_headersToDestroy;
+
+// A taskbar button that was moved, with its new neighbors.
+struct ButtonMove {
+    std::vector<HWND> moved;
+    std::vector<HWND> left;
+    std::vector<HWND> right;
+};
+
+// Moves handled once the mouse button is released.
+std::vector<ButtonMove> g_pendingButtonMoves;
 
 bool IsHeaderWindow(HWND hWnd) {
     WCHAR className[64];
@@ -3196,6 +3241,117 @@ void OnCtrlReleaseTimer() {
     }
 }
 
+////////////////////////////////////////
+// Dragging buttons in and out of groups.
+
+Group* HeaderGroupOf(const std::vector<HWND>& windows) {
+    for (HWND hWnd : windows) {
+        if (Group* g = GroupFromHeader(hWnd)) {
+            return g;
+        }
+    }
+    return nullptr;
+}
+
+Group* MemberGroupOf(const std::vector<HWND>& windows, HWND* member) {
+    for (HWND hWnd : windows) {
+        if (Group* g = GroupOfWindow(hWnd)) {
+            if (member) {
+                *member = hWnd;
+            }
+            return g;
+        }
+    }
+    return nullptr;
+}
+
+// Like in Chrome: a button dropped right after a header or between two windows
+// of a group joins it, a window dragged away from its group leaves it.
+void ProcessButtonMove(const ButtonMove& move) {
+    if (Group* g = HeaderGroupOf(move.moved)) {
+        // The windows of an expanded group follow its header.
+        if (g == g_expanded) {
+            for (HWND member : g->members) {
+                QueueShowTab(member);
+            }
+            StartAddTabQueue(10);
+        }
+        return;
+    }
+
+    Group* leftHeader = HeaderGroupOf(move.left);
+    HWND leftWindow = nullptr;
+    Group* leftMember = MemberGroupOf(move.left, &leftWindow);
+    Group* rightMember = MemberGroupOf(move.right, nullptr);
+
+    // The member after which the next moved window goes, null for the front.
+    HWND insertAfter = leftHeader ? nullptr : leftWindow;
+
+    for (HWND hWnd : FilterGroupableWindows(move.moved)) {
+        Group* current = GroupOfWindow(hWnd);
+        Group* target = nullptr;
+        if (leftHeader) {
+            target = leftHeader;
+        } else if (leftMember && leftMember == rightMember) {
+            target = leftMember;
+        } else if (leftMember && leftMember == current) {
+            // Moved to the end of its own group.
+            target = current;
+        }
+
+        if (current && current != target) {
+            // Stays where it was dropped.
+            DetachWindow(hWnd);
+        }
+
+        if (!target || !IsValidGroup(target)) {
+            continue;
+        }
+
+        std::erase(target->members, hWnd);
+        auto pos = target->members.begin();
+        if (insertAfter) {
+            auto it = std::find(target->members.begin(), target->members.end(),
+                                insertAfter);
+            if (it != target->members.end()) {
+                pos = it + 1;
+            }
+        }
+        target->members.insert(pos, hWnd);
+        insertAfter = hWnd;
+
+        // Dropped next to the header of a collapsed group.
+        if (target != g_expanded) {
+            HideTab(hWnd);
+        }
+
+        UpdateHeader(target);
+    }
+}
+
+void OnDragEndTimer() {
+    if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) {
+        return;
+    }
+
+    KillTimer(g_msgWndLocal, kTimerDragEnd);
+
+    std::vector<ButtonMove> moves = std::move(g_pendingButtonMoves);
+    g_pendingButtonMoves.clear();
+    for (const auto& move : moves) {
+        ProcessButtonMove(move);
+    }
+}
+
+void OnButtonMove(std::unique_ptr<ButtonMove> move) {
+    // While dragging, only the last position of each button counts.
+    std::erase_if(g_pendingButtonMoves, [&move](const ButtonMove& pending) {
+        return pending.moved == move->moved;
+    });
+    g_pendingButtonMoves.push_back(std::move(*move));
+    SetTimer(g_msgWndLocal, kTimerDragEnd, 50, nullptr);
+}
+
 void OnHeaderClick(HWND header, bool ctrl) {
     Group* g = GroupFromHeader(header);
     if (!g) {
@@ -3314,6 +3470,9 @@ void Shutdown(HWND hWnd) {
     }
     g_hiddenWindows.clear();
 
+    KillTimer(hWnd, kTimerDragEnd);
+    g_pendingButtonMoves.clear();
+
     KillTimer(hWnd, kTimerDestroyHeaders);
     for (HWND header : g_headersToDestroy) {
         DestroyWindow(header);
@@ -3346,6 +3505,11 @@ LRESULT CALLBACK MsgWndProc(HWND hWnd,
             return 0;
         }
 
+        case kMsgButtonMove:
+            OnButtonMove(std::unique_ptr<ButtonMove>(
+                reinterpret_cast<ButtonMove*>(lParam)));
+            return 0;
+
         case kMsgQuit:
             Shutdown(hWnd);
             return 0;
@@ -3363,6 +3527,9 @@ LRESULT CALLBACK MsgWndProc(HWND hWnd,
                     break;
                 case kTimerCtrlRelease:
                     OnCtrlReleaseTimer();
+                    break;
+                case kTimerDragEnd:
+                    OnDragEndTimer();
                     break;
                 case kTimerDestroyHeaders:
                     KillTimer(hWnd, kTimerDestroyHeaders);
@@ -3540,7 +3707,124 @@ bool OnTaskbarClick(PVOID taskGroup, PVOID taskItem) {
     return true;
 }
 
+// Called from the taskbar thread after a button was moved. Finds its new
+// neighbors and passes them to the window groups thread.
+void OnTaskGroupMoved(HDPA hdpa, PVOID taskBtnGroup, PVOID taskGroup) {
+    HWND msgWnd = g_msgWnd;
+    if (!msgWnd) {
+        return;
+    }
+
+    if (!taskGroup && taskBtnGroup) {
+        taskGroup = CTaskBtnGroup_GetGroup_Original(taskBtnGroup);
+    }
+
+    if (!taskGroup) {
+        return;
+    }
+
+    std::vector<HDPA> dpas;
+    if (hdpa) {
+        dpas.push_back(hdpa);
+    }
+    {
+        std::lock_guard lock(g_taskBtnGroupDpasMutex);
+        for (HDPA dpa : g_taskBtnGroupDpas) {
+            if (dpa != hdpa) {
+                dpas.push_back(dpa);
+            }
+        }
+    }
+
+    for (HDPA dpa : dpas) {
+        int count = DPA_GetPtrCount(dpa);
+
+        auto groupAt = [dpa, count](int i) -> PVOID {
+            if (i < 0 || i >= count) {
+                return nullptr;
+            }
+            PVOID btn = DPA_GetPtr(dpa, i);
+            return btn ? CTaskBtnGroup_GetGroup_Original(btn) : nullptr;
+        };
+
+        int index = -1;
+        for (int i = 0; i < count; i++) {
+            if (groupAt(i) == taskGroup) {
+                index = i;
+                break;
+            }
+        }
+
+        if (index == -1) {
+            continue;
+        }
+
+        auto windowsAt = [&groupAt](int i) {
+            PVOID group = groupAt(i);
+            return group ? GetTaskbarButtonWindows(group, nullptr)
+                         : std::vector<HWND>{};
+        };
+
+        auto* move = new ButtonMove{windowsAt(index), windowsAt(index - 1),
+                                    windowsAt(index + 1)};
+        Wh_Log(L"Button moved to %d", index);
+        if (move->moved.empty() ||
+            !PostMessage(msgWnd, kMsgButtonMove, 0,
+                         reinterpret_cast<LPARAM>(move))) {
+            delete move;
+        }
+        return;
+    }
+}
+
 }  // namespace WindowGroups
+
+using CTaskListWnd_ReorderTaskGroup_t = long(WINAPI*)(PVOID pThis,
+                                                      PVOID taskGroup,
+                                                      PVOID taskGroupOther);
+CTaskListWnd_ReorderTaskGroup_t CTaskListWnd_ReorderTaskGroup_Original;
+long WINAPI CTaskListWnd_ReorderTaskGroup_Hook(PVOID pThis,
+                                               PVOID taskGroup,
+                                               PVOID taskGroupOther) {
+    Wh_Log(L">");
+
+    if (g_taskBtnGroupMoveDepth++ == 0) {
+        g_taskBtnGroupMoveDpa = nullptr;
+        g_taskBtnGroupMoved = nullptr;
+    }
+
+    long ret =
+        CTaskListWnd_ReorderTaskGroup_Original(pThis, taskGroup, taskGroupOther);
+
+    if (--g_taskBtnGroupMoveDepth == 0) {
+        WindowGroups::OnTaskGroupMoved(g_taskBtnGroupMoveDpa, nullptr,
+                                       taskGroup);
+    }
+
+    return ret;
+}
+
+using CTaskListWnd__MoveTaskBtnGroup_t = long(WINAPI*)(PVOID pThis,
+                                                       int from,
+                                                       int to);
+CTaskListWnd__MoveTaskBtnGroup_t CTaskListWnd__MoveTaskBtnGroup_Original;
+long WINAPI CTaskListWnd__MoveTaskBtnGroup_Hook(PVOID pThis, int from, int to) {
+    Wh_Log(L"> from=%d, to=%d", from, to);
+
+    if (g_taskBtnGroupMoveDepth++ == 0) {
+        g_taskBtnGroupMoveDpa = nullptr;
+        g_taskBtnGroupMoved = nullptr;
+    }
+
+    long ret = CTaskListWnd__MoveTaskBtnGroup_Original(pThis, from, to);
+
+    if (--g_taskBtnGroupMoveDepth == 0 && g_taskBtnGroupMoved) {
+        WindowGroups::OnTaskGroupMoved(g_taskBtnGroupMoveDpa,
+                                       g_taskBtnGroupMoved, nullptr);
+    }
+
+    return ret;
+}
 
 thread_local bool g_inTaskListWndHandleClick;
 
@@ -4106,6 +4390,18 @@ bool HookTaskbarSymbols() {
                 CTaskListWnd__HandleClick_Hook,
                 true,
             },
+            {
+                {LR"(public: virtual long __cdecl CTaskListWnd::ReorderTaskGroup(struct ITaskGroup *,struct ITaskGroup *))"},
+                &CTaskListWnd_ReorderTaskGroup_Original,
+                CTaskListWnd_ReorderTaskGroup_Hook,
+                true,
+            },
+            {
+                {LR"(protected: long __cdecl CTaskListWnd::_MoveTaskBtnGroup(int,int))"},
+                &CTaskListWnd__MoveTaskBtnGroup_Original,
+                CTaskListWnd__MoveTaskBtnGroup_Hook,
+                true,
+            },
     };
 
     HMODULE module;
@@ -4294,6 +4590,9 @@ BOOL Wh_ModInit() {
 
     WindhawkUtils::SetFunctionHook(DPA_DeletePtr, DPA_DeletePtr_Hook,
                                    &DPA_DeletePtr_Original);
+
+    WindhawkUtils::SetFunctionHook(DPA_Destroy, DPA_Destroy_Hook,
+                                   &DPA_Destroy_Original);
 
     g_initialized = true;
 
