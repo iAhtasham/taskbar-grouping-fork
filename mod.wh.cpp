@@ -140,6 +140,7 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 #include <psapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <windowsx.h>
 #include <winrt/base.h>
 
 #include <algorithm>
@@ -1825,11 +1826,14 @@ namespace WindowGroups {
 
 constexpr WCHAR kHeaderClass[] = L"Windhawk_WindowGroupHeader";
 constexpr WCHAR kMsgClass[] = L"Windhawk_WindowGroupMsg";
+constexpr WCHAR kPopupClass[] = L"Windhawk_WindowGroupPopup";
 
 // Messages posted to the message window.
 enum : UINT {
     // wParam: header window, lParam: whether Ctrl was down.
     kMsgHeaderClick = WM_APP + 0x100,
+    // lParam: std::vector<HWND>* of windows to select or unselect.
+    kMsgSelect,
     kMsgQuit,
 };
 
@@ -1843,6 +1847,7 @@ enum : UINT_PTR {
     kTimerAddTabs = 1,
     kTimerHousekeeping,
     kTimerRehide,
+    kTimerCtrlRelease,
 };
 
 struct GroupColor {
@@ -1897,6 +1902,8 @@ std::vector<HWND> g_addTabQueue;
 // A window to activate once the queue is empty.
 HWND g_activateAfterQueue;
 DWORD g_lastToggleTick;
+// Windows selected with Ctrl+click.
+std::vector<HWND> g_selection;
 
 bool IsHeaderWindow(HWND hWnd) {
     WCHAR className[64];
@@ -2517,6 +2524,7 @@ void RemoveWindowFromGroup(HWND hWnd) {
 }
 
 void ForgetWindow(HWND hWnd) {
+    std::erase(g_selection, hWnd);
     RemoveFromAddTabQueue(hWnd);
     g_hiddenWindows.erase(hWnd);
     if (g_activateAfterQueue == hWnd) {
@@ -2590,9 +2598,479 @@ void OnRehideTimer() {
     }
 }
 
+////////////////////////////////////////
+// Selection: Ctrl+click taskbar buttons to select windows.
+
+void FlashTaskbarButton(HWND hWnd, bool flash) {
+    FLASHWINFO flashInfo{sizeof(flashInfo)};
+    flashInfo.hwnd = hWnd;
+    flashInfo.dwFlags = flash ? FLASHW_TRAY : FLASHW_STOP;
+    flashInfo.uCount = flash ? 1 : 0;
+    FlashWindowEx(&flashInfo);
+}
+
+void ClearSelection() {
+    for (HWND hWnd : g_selection) {
+        if (IsWindow(hWnd)) {
+            FlashTaskbarButton(hWnd, false);
+        }
+    }
+
+    g_selection.clear();
+    KillTimer(g_msgWndLocal, kTimerCtrlRelease);
+}
+
+void ToggleSelection(const std::vector<HWND>& windows) {
+    for (HWND hWnd : FilterGroupableWindows(windows)) {
+        auto it = std::find(g_selection.begin(), g_selection.end(), hWnd);
+        if (it != g_selection.end()) {
+            g_selection.erase(it);
+            FlashTaskbarButton(hWnd, false);
+        } else {
+            g_selection.push_back(hWnd);
+            FlashTaskbarButton(hWnd, true);
+        }
+    }
+
+    if (!g_selection.empty()) {
+        SetTimer(g_msgWndLocal, kTimerCtrlRelease, 50, nullptr);
+    } else {
+        KillTimer(g_msgWndLocal, kTimerCtrlRelease);
+    }
+}
+
+////////////////////////////////////////
+// Popup: create a group or edit one, with an optional name and a color.
+
+enum {
+    kIdTitle = 100,
+    kIdRemove,
+};
+
+struct Popup {
+    HWND hWnd = nullptr;
+    HWND edit = nullptr;
+    // Null when creating a group.
+    Group* group = nullptr;
+    // The windows of a new group.
+    std::vector<HWND> windows;
+    int colorIndex = 0;
+    UINT dpi = 96;
+    HFONT font = nullptr;
+    bool closing = false;
+};
+
+std::unique_ptr<Popup> g_popup;
+
+namespace PopupLayout {
+constexpr int kWidth = 288;
+constexpr int kHeight = 150;
+constexpr int kPadding = 12;
+constexpr int kLabelY = 12;
+constexpr int kLabelHeight = 20;
+constexpr int kEditY = 36;
+constexpr int kEditHeight = 26;
+constexpr int kSwatchY = 74;
+constexpr int kSwatchSize = 22;
+constexpr int kSwatchGap = 8;
+constexpr int kButtonY = 110;
+constexpr int kButtonHeight = 28;
+constexpr int kButtonWidth = 84;
+constexpr int kWideButtonWidth = 108;
+}  // namespace PopupLayout
+
+int PopupScale(int value) {
+    return MulDiv(value, g_popup ? g_popup->dpi : 96, 96);
+}
+
+RECT PopupSwatchRect(int index) {
+    using namespace PopupLayout;
+    int x = kPadding + index * (kSwatchSize + kSwatchGap);
+    return RECT{PopupScale(x), PopupScale(kSwatchY), PopupScale(x + kSwatchSize),
+                PopupScale(kSwatchY + kSwatchSize)};
+}
+
+int DefaultColorIndex() {
+    // The first color not used by another group, starting with blue.
+    for (int i = 0; i < kColorCount; i++) {
+        int colorIndex = (i + 1) % kColorCount;
+        if (std::none_of(g_groups.begin(), g_groups.end(),
+                         [colorIndex](const auto& group) {
+                             return group->colorIndex == colorIndex;
+                         })) {
+            return colorIndex;
+        }
+    }
+
+    return (int)(g_groups.size() % kColorCount);
+}
+
+void ClosePopup(bool keepSelection = false) {
+    if (!g_popup || g_popup->closing) {
+        return;
+    }
+
+    g_popup->closing = true;
+
+    bool creating = !g_popup->group;
+
+    DestroyWindow(g_popup->hWnd);
+    if (g_popup->font) {
+        DeleteObject(g_popup->font);
+    }
+    g_popup.reset();
+
+    if (creating && !keepSelection) {
+        ClearSelection();
+    }
+}
+
+void ApplyPopup() {
+    if (!g_popup) {
+        return;
+    }
+
+    WCHAR buffer[128];
+    GetWindowText(g_popup->edit, buffer, ARRAYSIZE(buffer));
+    std::wstring title = buffer;
+    title.erase(0, title.find_first_not_of(L" \t"));
+    title.erase(title.find_last_not_of(L" \t") + 1);
+
+    int colorIndex = g_popup->colorIndex;
+    Group* group = g_popup->group;
+    std::vector<HWND> windows = g_popup->windows;
+
+    // Clears the selection, which stops the flashing before the buttons are
+    // moved.
+    ClosePopup();
+
+    if (group) {
+        if (IsValidGroup(group)) {
+            group->title = title;
+            group->colorIndex = colorIndex;
+            UpdateHeaderIcon(group);
+            UpdateHeader(group);
+        }
+    } else {
+        CreateGroup(windows, title, colorIndex);
+    }
+}
+
+void OnPopupRemove() {
+    if (!g_popup) {
+        return;
+    }
+
+    Group* group = g_popup->group;
+    std::vector<HWND> windows = g_popup->windows;
+
+    ClosePopup();
+
+    if (group) {
+        if (IsValidGroup(group)) {
+            DestroyGroup(group);
+        }
+    } else {
+        for (HWND hWnd : windows) {
+            RemoveWindowFromGroup(hWnd);
+        }
+    }
+}
+
+void PaintPopup(HWND hWnd) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hWnd, &ps);
+
+    RECT client;
+    GetClientRect(hWnd, &client);
+    FillRect(hdc, &client, GetSysColorBrush(COLOR_WINDOW));
+
+    HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+
+    for (int i = 0; i < kColorCount; i++) {
+        RECT rc = PopupSwatchRect(i);
+
+        if (g_popup && i == g_popup->colorIndex) {
+            // A ring around the selected color.
+            int ring = PopupScale(3);
+            HBRUSH ringBrush = CreateSolidBrush(GetSysColor(COLOR_WINDOWTEXT));
+            HGDIOBJ oldBrush = SelectObject(hdc, ringBrush);
+            Ellipse(hdc, rc.left - ring, rc.top - ring, rc.right + ring + 1,
+                    rc.bottom + ring + 1);
+            SelectObject(hdc, oldBrush);
+            DeleteObject(ringBrush);
+
+            int gap = PopupScale(2);
+            HGDIOBJ oldBrush2 =
+                SelectObject(hdc, GetSysColorBrush(COLOR_WINDOW));
+            Ellipse(hdc, rc.left - ring + gap, rc.top - ring + gap,
+                    rc.right + ring - gap + 1, rc.bottom + ring - gap + 1);
+            SelectObject(hdc, oldBrush2);
+        }
+
+        HBRUSH brush = CreateSolidBrush(kColors[i].color);
+        HGDIOBJ oldBrush = SelectObject(hdc, brush);
+        Ellipse(hdc, rc.left, rc.top, rc.right + 1, rc.bottom + 1);
+        SelectObject(hdc, oldBrush);
+        DeleteObject(brush);
+    }
+
+    SelectObject(hdc, oldPen);
+    EndPaint(hWnd, &ps);
+}
+
+LRESULT CALLBACK PopupWndProc(HWND hWnd,
+                              UINT uMsg,
+                              WPARAM wParam,
+                              LPARAM lParam) {
+    switch (uMsg) {
+        case WM_PAINT:
+            PaintPopup(hWnd);
+            return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_CTLCOLORSTATIC:
+            SetBkColor(reinterpret_cast<HDC>(wParam),
+                       GetSysColor(COLOR_WINDOW));
+            SetTextColor(reinterpret_cast<HDC>(wParam),
+                         GetSysColor(COLOR_WINDOWTEXT));
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+
+        case WM_LBUTTONDOWN:
+            if (g_popup) {
+                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                for (int i = 0; i < kColorCount; i++) {
+                    RECT rc = PopupSwatchRect(i);
+                    InflateRect(&rc, PopupScale(3), PopupScale(3));
+                    if (PtInRect(&rc, pt)) {
+                        g_popup->colorIndex = i;
+                        InvalidateRect(hWnd, nullptr, FALSE);
+                        break;
+                    }
+                }
+            }
+            return 0;
+
+        case WM_KEYDOWN:
+            // Left/right arrows change the color when the focus isn't in the
+            // edit box.
+            if (g_popup && (wParam == VK_LEFT || wParam == VK_RIGHT)) {
+                int delta = wParam == VK_LEFT ? -1 : 1;
+                g_popup->colorIndex =
+                    (g_popup->colorIndex + delta + kColorCount) % kColorCount;
+                InvalidateRect(hWnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+
+        case DM_GETDEFID:
+            return MAKELRESULT(IDOK, DC_HASDEFID);
+
+        case WM_COMMAND:
+            switch (LOWORD(wParam)) {
+                case IDOK:
+                    ApplyPopup();
+                    return 0;
+                case IDCANCEL:
+                    ClosePopup();
+                    return 0;
+                case kIdRemove:
+                    OnPopupRemove();
+                    return 0;
+            }
+            break;
+
+        case WM_ACTIVATE:
+            // Clicking elsewhere cancels.
+            if (LOWORD(wParam) == WA_INACTIVE && g_popup &&
+                !g_popup->closing) {
+                PostMessage(hWnd, WM_CLOSE, 0, 0);
+            }
+            break;
+
+        case WM_CLOSE:
+            if (g_popup && g_popup->hWnd == hWnd) {
+                ClosePopup();
+            }
+            return 0;
+    }
+
+    return DefWindowProc(hWnd, uMsg, wParam, lParam);
+}
+
+void PositionPopup(HWND hWnd, POINT pt, int width, int height) {
+    MONITORINFO monitorInfo{sizeof(monitorInfo)};
+    GetMonitorInfo(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST),
+                   &monitorInfo);
+    const RECT& work = monitorInfo.rcWork;
+    int margin = PopupScale(8);
+
+    // Next to the taskbar, wherever it is.
+    int x = pt.x - width / 2;
+    int y = pt.y - height - margin;
+    if (pt.y >= work.bottom) {
+        y = work.bottom - height - margin;
+    } else if (pt.y < work.top) {
+        y = work.top + margin;
+    }
+    if (pt.x >= work.right) {
+        x = work.right - width - margin;
+    } else if (pt.x < work.left) {
+        x = work.left + margin;
+    }
+
+    x = std::clamp(x, (int)work.left + margin,
+                   std::max((int)work.left + margin,
+                            (int)work.right - width - margin));
+    y = std::clamp(y, (int)work.top + margin,
+                   std::max((int)work.top + margin,
+                            (int)work.bottom - height - margin));
+
+    SetWindowPos(hWnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+}
+
+HWND CreatePopupChild(PCWSTR className,
+                      PCWSTR text,
+                      DWORD style,
+                      int id,
+                      int x,
+                      int y,
+                      int width,
+                      int height) {
+    HWND hWnd = CreateWindowEx(
+        0, className, text, WS_CHILD | WS_VISIBLE | style, PopupScale(x),
+        PopupScale(y), PopupScale(width), PopupScale(height), g_popup->hWnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_hInstance,
+        nullptr);
+    SendMessage(hWnd, WM_SETFONT, reinterpret_cast<WPARAM>(g_popup->font),
+                FALSE);
+    return hWnd;
+}
+
+// Shows the popup for editing a group, or for creating one from windows if
+// group is null.
+void ShowPopup(Group* group, std::vector<HWND> windows) {
+    using namespace PopupLayout;
+
+    if (g_popup) {
+        ClosePopup(/*keepSelection=*/true);
+    }
+
+    if (!group) {
+        windows = FilterGroupableWindows(windows);
+        if (windows.empty()) {
+            ClearSelection();
+            return;
+        }
+    }
+
+    POINT pt;
+    GetCursorPos(&pt);
+
+    HWND hWnd = CreateWindowEx(WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+                                   WS_EX_CONTROLPARENT,
+                               kPopupClass, L"Window group",
+                               WS_POPUP | WS_BORDER, pt.x, pt.y, 1, 1, nullptr,
+                               nullptr, g_hInstance, nullptr);
+    if (!hWnd) {
+        ClearSelection();
+        return;
+    }
+
+    g_popup = std::make_unique<Popup>();
+    g_popup->hWnd = hWnd;
+    g_popup->group = group;
+    g_popup->windows = windows;
+    g_popup->colorIndex = group ? group->colorIndex : DefaultColorIndex();
+    g_popup->dpi = GetDpiForWindow(hWnd);
+
+    // Rounded corners on Windows 11.
+    DWORD cornerPreference = 2;  // DWMWCP_ROUND
+    DwmSetWindowAttribute(hWnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
+                          &cornerPreference, sizeof(cornerPreference));
+
+    NONCLIENTMETRICS ncm{sizeof(ncm)};
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0,
+                               g_popup->dpi);
+    g_popup->font = CreateFontIndirect(&ncm.lfMessageFont);
+
+    std::wstring label;
+    if (group) {
+        label = L"Edit group";
+    } else {
+        size_t count = windows.size();
+        label = L"New group · " + std::to_wstring(count) +
+                (count == 1 ? L" window" : L" windows");
+    }
+
+    int contentWidth = kWidth - 2 * kPadding;
+
+    CreatePopupChild(L"STATIC", label.c_str(), SS_LEFT | SS_NOPREFIX, -1,
+                     kPadding, kLabelY, contentWidth, kLabelHeight);
+
+    g_popup->edit = CreatePopupChild(
+        L"EDIT", group ? group->title.c_str() : L"",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, kIdTitle, kPadding, kEditY,
+        contentWidth, kEditHeight);
+    SendMessage(g_popup->edit, EM_SETCUEBANNER, TRUE,
+                reinterpret_cast<LPARAM>(L"Group name (optional)"));
+    SendMessage(g_popup->edit, EM_LIMITTEXT, 64, 0);
+
+    bool canRemove =
+        group || std::any_of(windows.begin(), windows.end(),
+                             [](HWND hWnd) { return GroupOfWindow(hWnd); });
+    if (canRemove) {
+        CreatePopupChild(L"BUTTON",
+                         group ? L"Ungroup" : L"Remove from group",
+                         WS_TABSTOP | BS_PUSHBUTTON, kIdRemove, kPadding,
+                         kButtonY, kWideButtonWidth, kButtonHeight);
+    }
+
+    int okX = kWidth - kPadding - kButtonWidth;
+    int cancelX = okX - kSwatchGap - kButtonWidth;
+    CreatePopupChild(L"BUTTON", L"Cancel", WS_TABSTOP | BS_PUSHBUTTON,
+                     IDCANCEL, cancelX, kButtonY, kButtonWidth, kButtonHeight);
+    CreatePopupChild(L"BUTTON", group ? L"Save" : L"Create",
+                     WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, okX, kButtonY,
+                     kButtonWidth, kButtonHeight);
+
+    PositionPopup(hWnd, pt, PopupScale(kWidth), PopupScale(kHeight));
+
+    ShowWindow(hWnd, SW_SHOW);
+    SetForegroundWindow(hWnd);
+    SetFocus(g_popup->edit);
+    SendMessage(g_popup->edit, EM_SETSEL, 0, -1);
+}
+
+void OnCtrlReleaseTimer() {
+    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) {
+        return;
+    }
+
+    KillTimer(g_msgWndLocal, kTimerCtrlRelease);
+
+    if (!g_selection.empty() && !g_popup) {
+        ShowPopup(nullptr, g_selection);
+    }
+}
+
 void OnHeaderClick(HWND header, bool ctrl) {
     Group* g = GroupFromHeader(header);
     if (!g) {
+        return;
+    }
+
+    if (ctrl) {
+        if (!g_selection.empty()) {
+            // Ctrl+click the header of a group to add the selected windows.
+            std::vector<HWND> selection = g_selection;
+            ClearSelection();
+            AddWindowsToGroup(g, selection);
+        } else {
+            ShowPopup(g, {});
+        }
         return;
     }
 
@@ -2672,9 +3150,13 @@ LRESULT CALLBACK HeaderWndProc(HWND hWnd,
 void Shutdown(HWND hWnd) {
     g_msgWnd = nullptr;
 
+    ClosePopup();
+    ClearSelection();
+
     KillTimer(hWnd, kTimerAddTabs);
     KillTimer(hWnd, kTimerHousekeeping);
     KillTimer(hWnd, kTimerRehide);
+    KillTimer(hWnd, kTimerCtrlRelease);
 
     g_addTabQueue.clear();
     g_activateAfterQueue = nullptr;
@@ -2711,6 +3193,13 @@ LRESULT CALLBACK MsgWndProc(HWND hWnd,
             OnHeaderClick(reinterpret_cast<HWND>(wParam), lParam != 0);
             return 0;
 
+        case kMsgSelect: {
+            std::unique_ptr<std::vector<HWND>> windows(
+                reinterpret_cast<std::vector<HWND>*>(lParam));
+            ToggleSelection(*windows);
+            return 0;
+        }
+
         case kMsgQuit:
             Shutdown(hWnd);
             return 0;
@@ -2725,6 +3214,9 @@ LRESULT CALLBACK MsgWndProc(HWND hWnd,
                     break;
                 case kTimerRehide:
                     OnRehideTimer();
+                    break;
+                case kTimerCtrlRelease:
+                    OnCtrlReleaseTimer();
                     break;
             }
             return 0;
@@ -2765,6 +3257,11 @@ DWORD WINAPI ThreadProc(void* parameter) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassEx(&wc);
 
+    wc.lpfnWndProc = PopupWndProc;
+    wc.lpszClassName = kPopupClass;
+    wc.style = CS_DROPSHADOW;
+    RegisterClassEx(&wc);
+
     // A hidden top-level window, can't be message-only to receive shell hook
     // messages.
     HWND msgWnd = CreateWindowEx(WS_EX_TOOLWINDOW, kMsgClass, nullptr, WS_POPUP,
@@ -2783,6 +3280,11 @@ DWORD WINAPI ThreadProc(void* parameter) {
     if (msgWnd) {
         MSG msg;
         while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+            // Enter, Esc and Tab in the popup.
+            if (g_popup && IsDialogMessage(g_popup->hWnd, &msg)) {
+                continue;
+            }
+
             TranslateMessage(&msg);
             DispatchMessage(&msg);
         }
@@ -2790,6 +3292,7 @@ DWORD WINAPI ThreadProc(void* parameter) {
 
     g_msgWndLocal = nullptr;
 
+    UnregisterClass(kPopupClass, g_hInstance);
     UnregisterClass(kHeaderClass, g_hInstance);
     UnregisterClass(kMsgClass, g_hInstance);
 
@@ -2868,7 +3371,20 @@ bool OnTaskbarClick(PVOID taskGroup, PVOID taskItem) {
         }
     }
 
-    return false;
+    // Ctrl+click selects the windows of the button instead of switching to
+    // them.
+    if (!ctrlOnly) {
+        return false;
+    }
+
+    auto* selected = new std::vector<HWND>(std::move(windows));
+    if (!PostMessage(msgWnd, kMsgSelect, 0,
+                     reinterpret_cast<LPARAM>(selected))) {
+        delete selected;
+        return false;
+    }
+
+    return true;
 }
 
 }  // namespace WindowGroups
