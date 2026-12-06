@@ -239,11 +239,12 @@ A timer also prunes windows that no longer exist every 2 seconds.
 
 **Underline.** The Windows 11 taskbar can't color its own buttons, so the line
 is drawn in a separate transparent window, owned by the taskbar so that it
-stays above it, and transparent to clicks. To find the buttons, the mod asks
-the taskbar for each window's button rectangle, by sending it the
-`HSHELL_GETMINRECT` shell hook message, the same query Windows uses for the
-minimize animation. This works because the mod runs in the same process as
-the taskbar, which can write the answer straight into the mod's structure. The
+stays above it, and transparent to clicks. To find the buttons, the group
+thread asks the taskbar thread, which calls `CTaskListWnd::GetMinRect` for
+each window: the function the taskbar uses for the minimize animation, which
+returns the button's rectangle on the screen. Before calling it, the mod checks
+that the function is in the task list object's function table, so a mismatch
+on another Windows version turns the underline off instead of crashing. The
 line is updated every 150 ms to follow the buttons as they move.
 
 **Unloading.** When the mod is disabled or unloaded, every group is destroyed:
@@ -262,6 +263,7 @@ unavailable.
 | `CTaskBtnGroup::GetTaskItem` | The same, on Windows 10 |
 | `CTaskListWnd::HandleClick` / `_HandleClick` | Header clicks, Ctrl+click selection |
 | `CTaskListWnd::ReorderTaskGroup` / `_MoveTaskBtnGroup` | Dragging buttons in and out of groups |
+| `CTaskListWnd::GetMinRect` | Button positions, for the underline |
 | `DPA_Destroy` | Forgetting a taskbar's button list when it's destroyed |
 
 Existing hooks that were extended: `TaskCreated` and `TaskDestroyed` (task item

@@ -240,6 +240,10 @@ int GetWindowGroupInsertIndex(HDPA hdpa);
 
 std::vector<HWND> GetTaskbarButtonWindows(PVOID taskGroup, PVOID taskItem);
 
+// Handles a request for button rectangles from the window groups thread, on
+// the taskbar thread. Returns false if uMsg isn't such a request.
+bool HandleButtonRectsRequest(UINT uMsg, LPARAM lParam);
+
 // Windows in a window group, and windows that left one recently. Their buttons
 // are placed by window groups, so they always get their own button, and are
 // never merged into or swapped with a pinned item, which would move them.
@@ -701,6 +705,10 @@ LRESULT WINAPI CTaskBand_v_WndProc_Hook(void* pThis,
                                         WPARAM wParam,
                                         LPARAM lParam) {
     LRESULT ret;
+
+    if (HandleButtonRectsRequest(Msg, lParam)) {
+        return 1;
+    }
 
     // Calls CTaskBand::_HandleWindowResolved.
     if (Msg == 0x44A) {
@@ -1693,6 +1701,103 @@ std::vector<HWND> GetTaskbarButtonWindows(PVOID taskGroup, PVOID taskItem) {
     return windows;
 }
 
+// Button rectangles, for the window group underline.
+
+using CTaskListWnd_GetMinRect_t = long(WINAPI*)(PVOID pThis,
+                                                PVOID taskGroup,
+                                                PVOID taskItem,
+                                                RECT* rect);
+CTaskListWnd_GetMinRect_t CTaskListWnd_GetMinRect_Original;
+
+// The primary taskbar's task list, as passed to CTaskListWnd::TaskCreated.
+std::atomic<PVOID> g_primaryTaskListUI;
+
+UINT g_buttonRectsMsg = RegisterWindowMessage(L"Windhawk_WindowGroupButtonRects");
+
+struct ButtonRectsRequest {
+    std::vector<HWND> windows;
+    // Filled in by the taskbar thread, empty if unknown.
+    std::vector<RECT> rects;
+};
+
+// Makes sure that GetMinRect can be called with this pointer: that it's in
+// the object's function table, so the object is of the right type.
+bool CanCallGetMinRect(PVOID taskListUI) {
+    static PVOID checkedTaskListUI;
+    static bool checkedResult;
+    if (taskListUI == checkedTaskListUI) {
+        return checkedResult;
+    }
+
+    checkedTaskListUI = taskListUI;
+    checkedResult = false;
+
+    if (!taskListUI || !CTaskListWnd_GetMinRect_Original) {
+        return false;
+    }
+
+    void** vtable = *(void***)taskListUI;
+    constexpr size_t kMaxEntries = 128;
+
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(vtable, &mbi, sizeof(mbi)) ||
+        mbi.State != MEM_COMMIT ||
+        (BYTE*)mbi.BaseAddress + mbi.RegionSize <
+            (BYTE*)(vtable + kMaxEntries)) {
+        return false;
+    }
+
+    for (size_t i = 0; i < kMaxEntries; i++) {
+        if (vtable[i] == (void*)CTaskListWnd_GetMinRect_Original) {
+            checkedResult = true;
+            break;
+        }
+    }
+
+    Wh_Log(L"GetMinRect %s", checkedResult ? L"available" : L"unavailable");
+    return checkedResult;
+}
+
+bool HandleButtonRectsRequest(UINT uMsg, LPARAM lParam) {
+    if (!g_buttonRectsMsg || uMsg != g_buttonRectsMsg) {
+        return false;
+    }
+
+    auto* request = reinterpret_cast<ButtonRectsRequest*>(lParam);
+    request->rects.assign(request->windows.size(), RECT{});
+
+    PVOID taskListUI = g_primaryTaskListUI;
+    if (!CanCallGetMinRect(taskListUI)) {
+        return true;
+    }
+
+    std::vector<std::pair<PVOID, PVOID>> items;  // taskItem, taskGroup
+    {
+        std::lock_guard lock(g_trackedTaskItemsMutex);
+        for (const auto& [item, tracked] : g_trackedTaskItems) {
+            items.push_back({item, tracked.taskGroup});
+        }
+    }
+
+    for (const auto& [item, group] : items) {
+        HWND hWnd = GetTaskItemWindow(item);
+        auto it = std::find(request->windows.begin(), request->windows.end(),
+                            hWnd);
+        if (it == request->windows.end()) {
+            continue;
+        }
+
+        RECT rect{};
+        if (SUCCEEDED(CTaskListWnd_GetMinRect_Original(taskListUI, group, item,
+                                                       &rect)) &&
+            !IsRectEmpty(&rect)) {
+            request->rects[it - request->windows.begin()] = rect;
+        }
+    }
+
+    return true;
+}
+
 // Where to insert the taskbar button of a window that's about to be added: next
 // to the first anchor window that has a button.
 struct ButtonPlacement {
@@ -1785,6 +1890,10 @@ LONG_PTR WINAPI CTaskListWnd_TaskCreated_Hook(PVOID pThis,
     Wh_Log(L">");
 
     TrackTaskItemCreated(taskGroup, taskItem);
+
+    if (CTaskListWnd_IsOnPrimaryTaskband_Original(pThis)) {
+        g_primaryTaskListUI = pThis;
+    }
 
     g_cTaskListWnd_TaskCreated_ThreadId = GetCurrentThreadId();
     PVOID prevTaskCreatedTaskItem = g_taskCreatedTaskItem;
@@ -3464,11 +3573,6 @@ HWND g_underlineWnd;
 RECT g_underlineRect;
 COLORREF g_underlineColor;
 
-struct ShellHookInfo {
-    HWND hwnd;
-    RECT rc;
-};
-
 HWND GetTaskbandWindow() {
     static HWND taskbandWnd;
     if (taskbandWnd && IsWindow(taskbandWnd)) {
@@ -3481,26 +3585,22 @@ HWND GetTaskbandWindow() {
     return taskbandWnd;
 }
 
-// Asks the taskbar where a window's button is, the same way Windows does for
-// the minimize animation.
-bool GetTaskbarButtonRect(HWND hWnd, RECT* rect) {
+// Asks the taskbar thread where the buttons of the windows are. Empty
+// rectangles for windows without a known button.
+std::vector<RECT> GetTaskbarButtonRects(const std::vector<HWND>& windows) {
+    ButtonRectsRequest request{windows, {}};
+
     HWND taskbandWnd = GetTaskbandWindow();
-    if (!taskbandWnd || !g_shellHookMsg) {
-        return false;
-    }
-
-    // Same process, so the taskbar can write to the structure directly.
-    ShellHookInfo info{hWnd, {}};
     DWORD_PTR result = 0;
-    if (!SendMessageTimeout(taskbandWnd, g_shellHookMsg, HSHELL_GETMINRECT,
-                            reinterpret_cast<LPARAM>(&info), SMTO_ABORTIFHUNG,
-                            200, &result) ||
-        !result || IsRectEmpty(&info.rc)) {
-        return false;
+    if (!taskbandWnd || !g_buttonRectsMsg ||
+        !SendMessageTimeout(taskbandWnd, g_buttonRectsMsg, 0,
+                            reinterpret_cast<LPARAM>(&request),
+                            SMTO_ABORTIFHUNG, 200, &result) ||
+        !result || request.rects.size() != windows.size()) {
+        return std::vector<RECT>(windows.size(), RECT{});
     }
 
-    *rect = info.rc;
-    return true;
+    return request.rects;
 }
 
 void HideUnderline() {
@@ -3596,30 +3696,48 @@ void DrawUnderline(const RECT& rect, COLORREF color) {
 
 // Called on a timer, to follow the buttons as they move.
 void UpdateUnderline() {
+    static bool lastFound = true;
+
     Group* g = g_expanded;
     if (!g_settings.windowGroupsUnderline || !g || !g->header) {
         HideUnderline();
         return;
     }
 
-    RECT span;
-    if (!GetTaskbarButtonRect(g->header, &span)) {
-        HideUnderline();
-        return;
+    std::vector<HWND> windows{g->header};
+    for (HWND member : g->members) {
+        if (!g_hiddenWindows.contains(member) &&
+            !std::count(g_addTabQueue.begin(), g_addTabQueue.end(), member)) {
+            windows.push_back(member);
+        }
     }
 
-    for (HWND member : g->members) {
-        if (g_hiddenWindows.contains(member) ||
-            std::count(g_addTabQueue.begin(), g_addTabQueue.end(), member)) {
+    std::vector<RECT> rects = GetTaskbarButtonRects(windows);
+
+    RECT span{};
+    for (const RECT& rect : rects) {
+        if (IsRectEmpty(&rect)) {
             continue;
         }
 
-        RECT rect;
-        if (GetTaskbarButtonRect(member, &rect)) {
+        if (IsRectEmpty(&span)) {
+            span = rect;
+        } else {
             span.left = std::min(span.left, rect.left);
             span.right = std::max(span.right, rect.right);
             span.bottom = std::max(span.bottom, rect.bottom);
         }
+    }
+
+    bool found = !IsRectEmpty(&rects[0]);
+    if (found != lastFound) {
+        Wh_Log(L"Underline: header button %s", found ? L"found" : L"not found");
+        lastFound = found;
+    }
+
+    if (!found) {
+        HideUnderline();
+        return;
     }
 
     UINT dpi = GetDpiForWindow(GetTaskbandWindow());
@@ -4677,6 +4795,12 @@ bool HookTaskbarSymbols() {
                 {LR"(protected: void __cdecl CTaskListWnd::_HandleClick(struct ITaskBtnGroup *,int,enum CTaskListWnd::eCLICKACTION,int,int))"},
                 &CTaskListWnd__HandleClick_Original,
                 CTaskListWnd__HandleClick_Hook,
+                true,
+            },
+            {
+                {LR"(public: virtual long __cdecl CTaskListWnd::GetMinRect(struct ITaskGroup *,struct ITaskItem *,struct tagRECT *))"},
+                &CTaskListWnd_GetMinRect_Original,
+                nullptr,
                 true,
             },
             {
