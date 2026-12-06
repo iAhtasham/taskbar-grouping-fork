@@ -173,8 +173,17 @@ taskbar. To make a group open right after its header instead:
    after its anchor.
 
 Windows are re-added one by one, about 40 ms apart, so their order is kept.
-The same mechanism places a new header where the first selected window was,
-and puts windows back where the header was when a group is ungrouped.
+The same mechanism places a new header right before the first selected window,
+which itself isn't moved, and puts windows back where the header was when a
+group is ungrouped.
+
+**Pinned apps.** In its default pinned items mode, the original mod lets a
+window take the place of its app's pinned button, and when that window's button
+goes away, it moves another window of the same app into the pinned place. Both
+would make windows jump around when groups collapse and expand. So windows in a
+group, and windows that left a group less than 5 seconds ago, are exempt: they
+always get their own button, they never take a pinned button's place, and they
+are never moved into one.
 
 **Which window is behind a button.** The taskbar's internal objects don't
 expose window handles directly. The mod tracks every task item the taskbar

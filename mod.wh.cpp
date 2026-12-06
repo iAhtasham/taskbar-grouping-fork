@@ -232,6 +232,47 @@ bool IsWindowGroupAppId(PCWSTR appId) {
 // to keep window groups in place, or -1 for the default position.
 int GetWindowGroupInsertIndex(HDPA hdpa);
 
+std::vector<HWND> GetTaskbarButtonWindows(PVOID taskGroup, PVOID taskItem);
+
+// Windows in a window group, and windows that left one recently. Their buttons
+// are placed by window groups, so they always get their own button, and are
+// never merged into or swapped with a pinned item, which would move them.
+// Value: 0 while grouped, or the tick count when the window left its group.
+std::mutex g_groupedWindowsMutex;
+std::unordered_map<HWND, DWORD> g_groupedWindows;
+
+// Long enough for the button of an ungrouped window to settle.
+constexpr DWORD kUngroupedWindowGracePeriod = 5000;
+
+void SetWindowGrouped(HWND hWnd, bool grouped) {
+    std::lock_guard lock(g_groupedWindowsMutex);
+
+    DWORD now = GetTickCount();
+    std::erase_if(g_groupedWindows, [now](const auto& item) {
+        return item.second &&
+               now - item.second > kUngroupedWindowGracePeriod;
+    });
+
+    if (grouped) {
+        g_groupedWindows[hWnd] = 0;
+    } else if (auto it = g_groupedWindows.find(hWnd);
+               it != g_groupedWindows.end()) {
+        it->second = now ? now : 1;
+    }
+}
+
+bool IsWindowGrouped(HWND hWnd) {
+    if (!hWnd) {
+        return false;
+    }
+
+    std::lock_guard lock(g_groupedWindowsMutex);
+    auto it = g_groupedWindows.find(hWnd);
+    return it != g_groupedWindows.end() &&
+           (!it->second ||
+            GetTickCount() - it->second <= kUngroupedWindowGracePeriod);
+}
+
 // The DPAs which hold the button groups of each taskbar, in visual order.
 std::mutex g_taskBtnGroupDpasMutex;
 std::unordered_set<HDPA> g_taskBtnGroupDpas;
@@ -511,6 +552,22 @@ void ProcessResolvedWindow(PVOID pThis, RESOLVEDWINDOW* resolvedWindow) {
     if (resolvedWindowProcessPathLen > 0) {
         SetAppIdProcessPath(pThis, resolvedAppIdStrUpper,
                             resolvedWindowProcessPathUpper);
+    }
+
+    if (resolvedWindow->hButtonWnd &&
+        IsWindowGrouped(resolvedWindow->hButtonWnd)) {
+        // Placed by window groups, don't group it or let it replace a pinned
+        // item.
+        if (resolvedWindow->pAppItemIdList) {
+            ILFree(resolvedWindow->pAppItemIdList);
+            resolvedWindow->pAppItemIdList = nullptr;
+        }
+
+        if (AddAppIdSuffix(resolvedWindow->szAppIdStr, L'w',
+                           (DWORD)(DWORD_PTR)resolvedWindow->hButtonWnd)) {
+            Wh_Log(L"Window group AppId: %s", resolvedWindow->szAppIdStr);
+        }
+        return;
     }
 
     bool matchedExcludedItem = false;
@@ -1493,6 +1550,15 @@ void HandleUnsuffixedInstanceOnTaskDestroyed(PVOID taskList_TaskListUI,
         return;
     }
 
+    // A window in a window group must stay next to its group.
+    for (HWND hWnd :
+         GetTaskbarButtonWindows(taskGroupMatched.get(), nullptr)) {
+        if (IsWindowGrouped(hWnd)) {
+            Wh_Log(L"Not swapping with a window group window");
+            return;
+        }
+    }
+
     bool taskGroupIsPinned = CTaskGroup_GetFlags_Original(taskGroup) & 1;
 
     Wh_Log(L"Swapping with matched suffixed item");
@@ -1741,6 +1807,12 @@ LONG_PTR OnTaskDestroyed(std::function<LONG_PTR()> original,
 
     TrackTaskItemDestroyed(taskItem);
 
+    // Hidden by window groups (or closed while grouped): leave the other
+    // windows where they are.
+    if (IsWindowGrouped(GetTaskItemWindow(taskItem))) {
+        return original();
+    }
+
     bool isPrimaryTaskbar =
         CTaskListWnd_IsOnPrimaryTaskband_Original(taskList_TaskListUI);
     int numItems = CTaskGroup_GetNumItems_Original(taskGroup);
@@ -1879,6 +1951,10 @@ LONG_PTR WINAPI CTaskListWnd__TaskCreated_Hook(PVOID pThis,
     };
 
     if (g_settings.pinnedItemsMode != PinnedItemsMode::replace) {
+        return original();
+    }
+
+    if (IsWindowGrouped(GetTaskItemWindow(taskItem))) {
         return original();
     }
 
@@ -2483,7 +2559,8 @@ void CreateHeaderWindow(Group* g) {
     UpdateHeaderIcon(g);
     UpdateHeader(g);
 
-    SetButtonPlacement(hWnd, g->members, /*before=*/true);
+    // Right before the first member, which isn't moved.
+    SetButtonPlacement(hWnd, {g->members.front()}, /*before=*/true);
 
     // Minimized, so that clicking its taskbar button tries to restore it,
     // which is caught by WM_QUERYOPEN in case the click hook isn't available.
@@ -2572,6 +2649,8 @@ void DestroyGroup(Group* g) {
     }
 
     for (HWND member : g->members) {
+        SetWindowGrouped(member, false);
+
         bool pending =
             std::count(g_addTabQueue.begin(), g_addTabQueue.end(), member);
         if ((g_hiddenWindows.contains(member) || pending) && IsWindow(member)) {
@@ -2615,6 +2694,7 @@ void DetachWindow(HWND hWnd) {
         return;
     }
 
+    SetWindowGrouped(hWnd, false);
     std::erase(g->members, hWnd);
     if (g->lastActive == hWnd) {
         g->lastActive = nullptr;
@@ -2660,18 +2740,23 @@ Group* CreateGroup(const std::vector<HWND>& windows,
     Group* g = group.get();
     g_groups.push_back(std::move(group));
 
+    for (HWND member : g->members) {
+        SetWindowGrouped(member, true);
+    }
+
     if (g_expanded) {
         CollapseGroup(g_expanded);
     }
 
     g_expanded = g;
 
-    // The new header appears before the first member, then the members are
-    // moved right after it.
+    // The group goes where the first selected window is: the header appears
+    // right before it, and it stays in place. The other windows are moved
+    // right after it.
     CreateHeaderWindow(g);
 
-    for (HWND member : g->members) {
-        QueueShowTab(member);
+    for (size_t i = 1; i < g->members.size(); i++) {
+        QueueShowTab(g->members[i]);
     }
 
     StartAddTabQueue(300);
@@ -2688,6 +2773,7 @@ void AddWindowsToGroup(Group* g, const std::vector<HWND>& windows) {
 
         DetachWindow(hWnd);
         g->members.push_back(hWnd);
+        SetWindowGrouped(hWnd, true);
 
         if (g == g_expanded) {
             // Moved after the other members.
@@ -3342,6 +3428,7 @@ void ProcessButtonMove(const ButtonMove& move) {
             }
         }
         target->members.insert(pos, hWnd);
+        SetWindowGrouped(hWnd, true);
         insertAfter = hWnd;
 
         // Dropped next to the header of a collapsed group.
