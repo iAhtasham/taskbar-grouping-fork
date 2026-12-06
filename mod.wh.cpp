@@ -224,6 +224,10 @@ bool IsWindowGroupAppId(PCWSTR appId) {
                             kWindowGroupAppIdPrefixLen) == 0;
 }
 
+// Returns the index at which the taskbar button being created must be inserted
+// to keep window groups in place, or -1 for the default position.
+int GetWindowGroupInsertIndex(HDPA hdpa);
+
 WinVersion g_winVersion;
 
 std::atomic<bool> g_initialized;
@@ -1263,6 +1267,11 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
 
     Wh_Log(L"> i=%d, count=%d", i, DPA_GetPtrCount(hdpa));
 
+    if (int groupIndex = GetWindowGroupInsertIndex(hdpa); groupIndex != -1) {
+        Wh_Log(L"Window group insert index: %d", groupIndex);
+        return DPA_InsertPtr_Original(hdpa, groupIndex, p);
+    }
+
     if (g_taskCreatedReplacingPinnedThreadId == GetCurrentThreadId() && p) {
         int pinnedIndex = FindPinnedTaskBtnGroupIndexForSuffixed(hdpa, p);
         Wh_Log(L"Matched pinned item index: %d", pinnedIndex);
@@ -1578,6 +1587,88 @@ std::vector<HWND> GetTaskbarButtonWindows(PVOID taskGroup, PVOID taskItem) {
     return windows;
 }
 
+// Where to insert the taskbar button of a window that's about to be added: next
+// to the first anchor window that has a button.
+struct ButtonPlacement {
+    std::vector<HWND> anchors;
+    bool before;
+    DWORD tick;
+};
+
+constexpr DWORD kButtonPlacementTimeout = 5000;
+
+std::mutex g_buttonPlacementsMutex;
+std::unordered_map<HWND, ButtonPlacement> g_buttonPlacements;
+
+// The task item passed to CTaskListWnd::TaskCreated on this thread.
+thread_local PVOID g_taskCreatedTaskItem;
+
+void SetButtonPlacement(HWND hWnd, std::vector<HWND> anchors, bool before) {
+    std::lock_guard lock(g_buttonPlacementsMutex);
+
+    DWORD now = GetTickCount();
+    std::erase_if(g_buttonPlacements, [now](const auto& item) {
+        return now - item.second.tick > kButtonPlacementTimeout;
+    });
+
+    g_buttonPlacements[hWnd] = {std::move(anchors), before, now};
+}
+
+int FindTaskBtnGroupIndexOfWindow(HDPA hdpa, HWND hWnd) {
+    int count = DPA_GetPtrCount(hdpa);
+    for (int i = 0; i < count; i++) {
+        PVOID taskBtnGroup = DPA_GetPtr(hdpa, i);
+        if (!taskBtnGroup) {
+            continue;
+        }
+
+        PVOID taskGroup = CTaskBtnGroup_GetGroup_Original(taskBtnGroup);
+        if (!taskGroup) {
+            continue;
+        }
+
+        std::vector<HWND> windows = GetTaskbarButtonWindows(taskGroup, nullptr);
+        if (std::find(windows.begin(), windows.end(), hWnd) != windows.end()) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+int GetWindowGroupInsertIndex(HDPA hdpa) {
+    HWND hWnd = GetTaskItemWindow(g_taskCreatedTaskItem);
+    if (!hWnd) {
+        return -1;
+    }
+
+    ButtonPlacement placement;
+    {
+        std::lock_guard lock(g_buttonPlacementsMutex);
+        auto it = g_buttonPlacements.find(hWnd);
+        if (it == g_buttonPlacements.end() ||
+            GetTickCount() - it->second.tick > kButtonPlacementTimeout) {
+            return -1;
+        }
+
+        // Not erased, the button is created once per monitor.
+        placement = it->second;
+    }
+
+    for (HWND anchor : placement.anchors) {
+        if (anchor == hWnd) {
+            continue;
+        }
+
+        int index = FindTaskBtnGroupIndexOfWindow(hdpa, anchor);
+        if (index != -1) {
+            return placement.before ? index : index + 1;
+        }
+    }
+
+    return -1;
+}
+
 using CTaskListWnd_TaskCreated_t = LONG_PTR(WINAPI*)(PVOID pThis,
                                                      PVOID taskGroup,
                                                      PVOID taskItem);
@@ -1590,9 +1681,13 @@ LONG_PTR WINAPI CTaskListWnd_TaskCreated_Hook(PVOID pThis,
     TrackTaskItemCreated(taskGroup, taskItem);
 
     g_cTaskListWnd_TaskCreated_ThreadId = GetCurrentThreadId();
+    PVOID prevTaskCreatedTaskItem = g_taskCreatedTaskItem;
+    g_taskCreatedTaskItem = taskItem;
 
     LONG_PTR ret =
         CTaskListWnd_TaskCreated_Original(pThis, taskGroup, taskItem);
+
+    g_taskCreatedTaskItem = prevTaskCreatedTaskItem;
 
     g_cTaskListWnd_TaskCreated_ThreadId = 0;
 
@@ -1850,6 +1945,7 @@ enum : UINT_PTR {
     kTimerHousekeeping,
     kTimerRehide,
     kTimerCtrlRelease,
+    kTimerDestroyHeaders,
 };
 
 struct GroupColor {
@@ -1906,6 +2002,8 @@ HWND g_activateAfterQueue;
 DWORD g_lastToggleTick;
 // Windows selected with Ctrl+click.
 std::vector<HWND> g_selection;
+// Headers of destroyed groups, kept until the buttons replacing them appear.
+std::vector<HWND> g_headersToDestroy;
 
 bool IsHeaderWindow(HWND hWnd) {
     WCHAR className[64];
@@ -1980,13 +2078,50 @@ void StartAddTabQueue(UINT firstDelay) {
     SetTimer(g_msgWndLocal, kTimerAddTabs, firstDelay, nullptr);
 }
 
+// The windows after which a member's button goes, in order of preference: the
+// members before it which have a button, then the header.
+std::vector<HWND> GetMemberAnchors(Group* g, HWND hWnd) {
+    std::vector<HWND> anchors;
+
+    auto it = std::find(g->members.begin(), g->members.end(), hWnd);
+    while (it != g->members.begin()) {
+        --it;
+        if (!g_hiddenWindows.contains(*it) &&
+            !std::count(g_addTabQueue.begin(), g_addTabQueue.end(), *it)) {
+            anchors.push_back(*it);
+        }
+    }
+
+    if (g->header) {
+        anchors.push_back(g->header);
+    }
+
+    return anchors;
+}
+
+// Adds the button of a group member right after the header or the previous
+// member, moving it there if it's already shown.
+void ShowMemberTab(Group* g, HWND hWnd) {
+    SetButtonPlacement(hWnd, GetMemberAnchors(g, hWnd), /*before=*/false);
+
+    if (!g_hiddenWindows.contains(hWnd) && g_taskbarList) {
+        g_taskbarList->DeleteTab(hWnd);
+    }
+
+    ShowTab(hWnd);
+}
+
 void OnAddTabTimer() {
     while (!g_addTabQueue.empty()) {
         HWND hWnd = g_addTabQueue.front();
         g_addTabQueue.erase(g_addTabQueue.begin());
         if (IsWindow(hWnd)) {
-            ShowTab(hWnd);
-            SetTimer(g_msgWndLocal, kTimerAddTabs, 50, nullptr);
+            if (Group* g = GroupOfWindow(hWnd)) {
+                ShowMemberTab(g, hWnd);
+            } else {
+                ShowTab(hWnd);
+            }
+            SetTimer(g_msgWndLocal, kTimerAddTabs, 40, nullptr);
             return;
         }
         g_hiddenWindows.erase(hWnd);
@@ -2299,6 +2434,8 @@ void CreateHeaderWindow(Group* g) {
     UpdateHeaderIcon(g);
     UpdateHeader(g);
 
+    SetButtonPlacement(hWnd, g->members, /*before=*/true);
+
     // Minimized, so that clicking its taskbar button tries to restore it,
     // which is caught by WM_QUERYOPEN in case the click hook isn't available.
     ShowWindow(hWnd, SW_SHOWMINNOACTIVE);
@@ -2351,23 +2488,14 @@ void ExpandGroup(Group* g, bool activate) {
 
     g_expanded = g;
 
-    // Move the header to the end of the taskbar, followed by the members.
-    for (HWND member : g->members) {
-        HideTab(member);
-    }
-
-    if (g->header && g_taskbarList) {
-        g_taskbarList->DeleteTab(g->header);
-        g_taskbarList->AddTab(g->header);
-    }
-
+    // The members open in place, right after the header.
     for (HWND member : g->members) {
         QueueShowTab(member);
     }
 
     g_activateAfterQueue = activate ? GetWindowToActivate(g) : nullptr;
 
-    StartAddTabQueue(150);
+    StartAddTabQueue(10);
     UpdateAllHeaders();
 }
 
@@ -2387,8 +2515,18 @@ void DestroyGroup(Group* g) {
         g_expanded = nullptr;
     }
 
+    // Bring the hidden members back in place of the header, which is
+    // destroyed a bit later for that.
+    std::vector<HWND> anchors;
+    if (g->header) {
+        anchors.push_back(g->header);
+    }
+
     for (HWND member : g->members) {
-        if (g_hiddenWindows.contains(member) && IsWindow(member)) {
+        bool pending =
+            std::count(g_addTabQueue.begin(), g_addTabQueue.end(), member);
+        if ((g_hiddenWindows.contains(member) || pending) && IsWindow(member)) {
+            SetButtonPlacement(member, anchors, /*before=*/true);
             ShowTab(member);
         } else {
             RemoveFromAddTabQueue(member);
@@ -2398,7 +2536,12 @@ void DestroyGroup(Group* g) {
 
     if (g->header) {
         SetWindowLongPtr(g->header, GWLP_USERDATA, 0);
-        DestroyWindow(g->header);
+        if (g_msgWndLocal && g_msgWnd) {
+            g_headersToDestroy.push_back(g->header);
+            SetTimer(g_msgWndLocal, kTimerDestroyHeaders, 1000, nullptr);
+        } else {
+            DestroyWindow(g->header);
+        }
         g->header = nullptr;
     }
 
@@ -2474,19 +2617,15 @@ Group* CreateGroup(const std::vector<HWND>& windows,
 
     g_expanded = g;
 
-    for (HWND member : g->members) {
-        HideTab(member);
-    }
-
-    // The new header appears at the end of the taskbar, followed by the
-    // members.
+    // The new header appears before the first member, then the members are
+    // moved right after it.
     CreateHeaderWindow(g);
 
     for (HWND member : g->members) {
         QueueShowTab(member);
     }
 
-    StartAddTabQueue(250);
+    StartAddTabQueue(300);
     UpdateAllHeaders();
 
     return g;
@@ -2502,8 +2641,7 @@ void AddWindowsToGroup(Group* g, const std::vector<HWND>& windows) {
         g->members.push_back(hWnd);
 
         if (g == g_expanded) {
-            // Re-add to place it after the other members.
-            HideTab(hWnd);
+            // Moved after the other members.
             QueueShowTab(hWnd);
         } else {
             HideTab(hWnd);
@@ -2511,7 +2649,7 @@ void AddWindowsToGroup(Group* g, const std::vector<HWND>& windows) {
     }
 
     if (g == g_expanded) {
-        StartAddTabQueue(100);
+        StartAddTabQueue(10);
         UpdateHeader(g);
     } else {
         ExpandGroup(g, false);
@@ -3176,6 +3314,12 @@ void Shutdown(HWND hWnd) {
     }
     g_hiddenWindows.clear();
 
+    KillTimer(hWnd, kTimerDestroyHeaders);
+    for (HWND header : g_headersToDestroy) {
+        DestroyWindow(header);
+    }
+    g_headersToDestroy.clear();
+
     DeregisterShellHookWindow(hWnd);
     DestroyWindow(hWnd);
     PostQuitMessage(0);
@@ -3219,6 +3363,13 @@ LRESULT CALLBACK MsgWndProc(HWND hWnd,
                     break;
                 case kTimerCtrlRelease:
                     OnCtrlReleaseTimer();
+                    break;
+                case kTimerDestroyHeaders:
+                    KillTimer(hWnd, kTimerDestroyHeaders);
+                    for (HWND header : g_headersToDestroy) {
+                        DestroyWindow(header);
+                    }
+                    g_headersToDestroy.clear();
                     break;
             }
             return 0;
