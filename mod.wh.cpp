@@ -140,8 +140,10 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 #include <shlwapi.h>
 #include <winrt/base.h>
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1444,6 +1446,110 @@ void HandleUnsuffixedInstanceOnTaskDestroyed(PVOID taskList_TaskListUI,
     }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Window groups: mapping of taskbar task items to their windows.
+
+using CWindowTaskItem_GetWindow_t = HWND(WINAPI*)(PVOID pThis);
+CWindowTaskItem_GetWindow_t CWindowTaskItem_GetWindow_Original;
+CWindowTaskItem_GetWindow_t CImmersiveTaskItem_GetWindow_Original;
+void* CWindowTaskItem_vftable;
+void* CImmersiveTaskItem_vftable;
+
+using CTaskBtnGroup_GetTaskItem_t = PVOID(WINAPI*)(PVOID pThis, int index);
+CTaskBtnGroup_GetTaskItem_t CTaskBtnGroup_GetTaskItem_Original;
+
+struct TrackedTaskItem {
+    PVOID taskGroup;
+    // A task item is created once per taskbar (monitor) it's shown on.
+    int refCount;
+};
+
+// Accessed from the taskbar thread only, the mutex is just a precaution.
+std::mutex g_trackedTaskItemsMutex;
+std::unordered_map<PVOID, TrackedTaskItem> g_trackedTaskItems;
+
+bool CanGetTaskItemWindows() {
+    return CWindowTaskItem_GetWindow_Original && CWindowTaskItem_vftable &&
+           CImmersiveTaskItem_GetWindow_Original && CImmersiveTaskItem_vftable;
+}
+
+HWND GetTaskItemWindow(PVOID taskItem) {
+    if (!taskItem || !CanGetTaskItemWindows()) {
+        return nullptr;
+    }
+
+    // Only these two task item types are backed by a window.
+    void* vftable = *(void**)taskItem;
+    HWND hWnd = nullptr;
+    if (vftable == CWindowTaskItem_vftable) {
+        hWnd = CWindowTaskItem_GetWindow_Original(taskItem);
+    } else if (vftable == CImmersiveTaskItem_vftable) {
+        hWnd = CImmersiveTaskItem_GetWindow_Original(taskItem);
+    }
+
+    return hWnd && IsWindow(hWnd) ? hWnd : nullptr;
+}
+
+void TrackTaskItemCreated(PVOID taskGroup, PVOID taskItem) {
+    if (!taskGroup || !taskItem) {
+        return;
+    }
+
+    std::lock_guard lock(g_trackedTaskItemsMutex);
+    auto& tracked = g_trackedTaskItems[taskItem];
+    tracked.taskGroup = taskGroup;
+    tracked.refCount++;
+}
+
+void TrackTaskItemDestroyed(PVOID taskItem) {
+    if (!taskItem) {
+        return;
+    }
+
+    std::lock_guard lock(g_trackedTaskItemsMutex);
+    auto it = g_trackedTaskItems.find(taskItem);
+    if (it != g_trackedTaskItems.end() && --it->second.refCount <= 0) {
+        g_trackedTaskItems.erase(it);
+    }
+}
+
+// Returns the windows of a taskbar button. If taskItem is set, only its window
+// is returned.
+std::vector<HWND> GetTaskbarButtonWindows(PVOID taskGroup, PVOID taskItem) {
+    std::vector<HWND> windows;
+
+    if (taskItem) {
+        if (HWND hWnd = GetTaskItemWindow(taskItem)) {
+            windows.push_back(hWnd);
+        }
+        return windows;
+    }
+
+    if (!taskGroup) {
+        return windows;
+    }
+
+    std::vector<PVOID> taskItems;
+    {
+        std::lock_guard lock(g_trackedTaskItemsMutex);
+        for (const auto& [item, tracked] : g_trackedTaskItems) {
+            if (tracked.taskGroup == taskGroup) {
+                taskItems.push_back(item);
+            }
+        }
+    }
+
+    for (PVOID item : taskItems) {
+        HWND hWnd = GetTaskItemWindow(item);
+        if (hWnd && std::find(windows.begin(), windows.end(), hWnd) ==
+                        windows.end()) {
+            windows.push_back(hWnd);
+        }
+    }
+
+    return windows;
+}
+
 using CTaskListWnd_TaskCreated_t = LONG_PTR(WINAPI*)(PVOID pThis,
                                                      PVOID taskGroup,
                                                      PVOID taskItem);
@@ -1452,6 +1558,8 @@ LONG_PTR WINAPI CTaskListWnd_TaskCreated_Hook(PVOID pThis,
                                               PVOID taskGroup,
                                               PVOID taskItem) {
     Wh_Log(L">");
+
+    TrackTaskItemCreated(taskGroup, taskItem);
 
     g_cTaskListWnd_TaskCreated_ThreadId = GetCurrentThreadId();
 
@@ -1473,6 +1581,8 @@ LONG_PTR OnTaskDestroyed(std::function<LONG_PTR()> original,
     if (!taskItem) {
         return original();
     }
+
+    TrackTaskItemDestroyed(taskItem);
 
     bool isPrimaryTaskbar =
         CTaskListWnd_IsOnPrimaryTaskband_Original(taskList_TaskListUI);
@@ -2138,6 +2248,37 @@ bool HookTaskbarSymbols() {
                 {LR"(protected: long __cdecl CTaskListWnd::_TaskCreated(struct ITaskGroup *,struct ITaskItem *,int))"},
                 &CTaskListWnd__TaskCreated_Original,
                 CTaskListWnd__TaskCreated_Hook,
+            },
+            // Window groups. Optional, the feature is disabled without them.
+            {
+                {LR"(public: virtual struct HWND__ * __cdecl CWindowTaskItem::GetWindow(void))"},
+                &CWindowTaskItem_GetWindow_Original,
+                nullptr,
+                true,
+            },
+            {
+                {LR"(public: virtual struct HWND__ * __cdecl CImmersiveTaskItem::GetWindow(void))"},
+                &CImmersiveTaskItem_GetWindow_Original,
+                nullptr,
+                true,
+            },
+            {
+                {LR"(const CWindowTaskItem::`vftable'{for `ITaskItem'})"},
+                &CWindowTaskItem_vftable,
+                nullptr,
+                true,
+            },
+            {
+                {LR"(const CImmersiveTaskItem::`vftable'{for `ITaskItem'})"},
+                &CImmersiveTaskItem_vftable,
+                nullptr,
+                true,
+            },
+            {
+                {LR"(public: virtual struct ITaskItem * __cdecl CTaskBtnGroup::GetTaskItem(int))"},
+                &CTaskBtnGroup_GetTaskItem_Original,
+                nullptr,
+                true,
             },
     };
 
