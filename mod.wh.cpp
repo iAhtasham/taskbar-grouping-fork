@@ -135,6 +135,8 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 
 #include <windhawk_utils.h>
 
+#include <dwmapi.h>
+#include <propsys.h>
 #include <psapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -142,7 +144,9 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -206,6 +210,16 @@ enum class WinVersion {
 
 constexpr WCHAR kCustomGroupPrefix[] = L"Windhawk_Group_";
 constexpr size_t kCustomGroupPrefixLen = ARRAYSIZE(kCustomGroupPrefix) - 1;
+
+// The app ID prefix of window group header buttons.
+constexpr WCHAR kWindowGroupAppIdPrefix[] = L"Windhawk.WindowGroup.";
+constexpr size_t kWindowGroupAppIdPrefixLen =
+    ARRAYSIZE(kWindowGroupAppIdPrefix) - 1;
+
+bool IsWindowGroupAppId(PCWSTR appId) {
+    return appId && wcsncmp(appId, kWindowGroupAppIdPrefix,
+                            kWindowGroupAppIdPrefixLen) == 0;
+}
 
 WinVersion g_winVersion;
 
@@ -821,11 +835,17 @@ void ForEachSuffixedTaskGroup(PVOID taskBand,
 }
 
 bool TaskGroupUsesWindowIcons(PVOID taskGroup) {
+    PCWSTR appId = CTaskGroup_GetAppID_Original(taskGroup);
+
+    // Window group headers draw their own icon.
+    if (IsWindowGroupAppId(appId)) {
+        return true;
+    }
+
     if (g_settings.windowIconsProgramItems.empty()) {
         return g_settings.useWindowIcons;
     }
 
-    PCWSTR appId = CTaskGroup_GetAppID_Original(taskGroup);
     if (!appId) {
         return g_settings.useWindowIcons;
     }
@@ -970,6 +990,11 @@ HRESULT WINAPI CTaskBand_Launch_Hook(PVOID pThis,
                                      PVOID point,
                                      int launchFromTaskbarOptions) {
     Wh_Log(L">");
+
+    // Nothing to launch for window group headers, e.g. on middle click.
+    if (IsWindowGroupAppId(CTaskGroup_GetAppID_Original(taskGroup))) {
+        return S_OK;
+    }
 
     winrt::com_ptr<IUnknown> taskGroupWithoutSuffix =
         GetTaskGroupWithoutSuffix(taskGroup);
@@ -1785,6 +1810,1125 @@ int WINAPI CompareStringOrdinal_Hook(LPCWCH lpString1,
                                          cchCount2, bIgnoreCase);
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Window groups: Chrome-like groups of taskbar buttons.
+//
+// Each group has a header button on the taskbar, backed by a minimized,
+// off-screen window. Clicking the header expands the group and collapses the
+// other groups. Collapsing removes the taskbar buttons of the group's windows
+// with ITaskbarList::DeleteTab, expanding brings them back with AddTab.
+//
+// All group state lives on a dedicated thread. The taskbar hooks only post
+// messages to it, so the taskbar thread never waits for it.
+
+namespace WindowGroups {
+
+constexpr WCHAR kHeaderClass[] = L"Windhawk_WindowGroupHeader";
+constexpr WCHAR kMsgClass[] = L"Windhawk_WindowGroupMsg";
+
+// Messages posted to the message window.
+enum : UINT {
+    // wParam: header window, lParam: whether Ctrl was down.
+    kMsgHeaderClick = WM_APP + 0x100,
+    kMsgQuit,
+};
+
+// Messages posted to header windows.
+enum : UINT {
+    kMsgHeaderActivated = WM_APP + 0x200,
+    kMsgHeaderReminimize,
+};
+
+enum : UINT_PTR {
+    kTimerAddTabs = 1,
+    kTimerHousekeeping,
+    kTimerRehide,
+};
+
+struct GroupColor {
+    PCWSTR name;
+    COLORREF color;
+};
+
+// The colors of Chrome tab groups.
+constexpr GroupColor kColors[] = {
+    {L"Grey", RGB(0x5F, 0x63, 0x68)},   {L"Blue", RGB(0x1A, 0x73, 0xE8)},
+    {L"Red", RGB(0xD9, 0x30, 0x25)},    {L"Yellow", RGB(0xF9, 0xAB, 0x00)},
+    {L"Green", RGB(0x1E, 0x8E, 0x3E)},  {L"Pink", RGB(0xD0, 0x18, 0x84)},
+    {L"Purple", RGB(0x93, 0x34, 0xE6)}, {L"Cyan", RGB(0x00, 0x7B, 0x83)},
+    {L"Orange", RGB(0xFA, 0x90, 0x3E)},
+};
+constexpr int kColorCount = ARRAYSIZE(kColors);
+
+constexpr PROPERTYKEY kPKEY_AppUserModel_ID = {
+    {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+    5};
+constexpr PROPERTYKEY kPKEY_AppUserModel_PreventPinning = {
+    {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+    9};
+
+struct Group {
+    int id;
+    std::wstring title;
+    int colorIndex;
+    HWND header = nullptr;
+    HICON iconBig = nullptr;
+    HICON iconSmall = nullptr;
+    std::vector<HWND> members;
+    HWND lastActive = nullptr;
+};
+
+HINSTANCE g_hInstance;
+HANDLE g_thread;
+// Set while the thread is running. Read by the taskbar hooks.
+std::atomic<HWND> g_msgWnd;
+
+// The fields below are only accessed by the window groups thread.
+HWND g_msgWndLocal;
+ITaskbarList* g_taskbarList;
+UINT g_shellHookMsg;
+std::vector<std::unique_ptr<Group>> g_groups;
+Group* g_expanded;
+int g_nextGroupId = 1;
+// Windows whose taskbar buttons were removed by us.
+std::unordered_set<HWND> g_hiddenWindows;
+// Windows whose taskbar buttons are re-added one by one to keep their order.
+std::vector<HWND> g_addTabQueue;
+// A window to activate once the queue is empty.
+HWND g_activateAfterQueue;
+DWORD g_lastToggleTick;
+
+bool IsHeaderWindow(HWND hWnd) {
+    WCHAR className[64];
+    return GetClassName(hWnd, className, ARRAYSIZE(className)) &&
+           wcscmp(className, kHeaderClass) == 0;
+}
+
+Group* GroupFromHeader(HWND hWnd) {
+    for (const auto& group : g_groups) {
+        if (group->header == hWnd) {
+            return group.get();
+        }
+    }
+    return nullptr;
+}
+
+Group* GroupOfWindow(HWND hWnd) {
+    for (const auto& group : g_groups) {
+        if (std::find(group->members.begin(), group->members.end(), hWnd) !=
+            group->members.end()) {
+            return group.get();
+        }
+    }
+    return nullptr;
+}
+
+bool IsValidGroup(const Group* g) {
+    return g && std::any_of(g_groups.begin(), g_groups.end(),
+                            [g](const auto& group) { return group.get() == g; });
+}
+
+std::wstring GroupDisplayName(const Group* g) {
+    if (!g->title.empty()) {
+        return g->title;
+    }
+
+    size_t count = g->members.size();
+    return std::to_wstring(count) + (count == 1 ? L" window" : L" windows");
+}
+
+////////////////////////////////////////
+// Taskbar buttons.
+
+void RemoveFromAddTabQueue(HWND hWnd) {
+    std::erase(g_addTabQueue, hWnd);
+}
+
+void HideTab(HWND hWnd) {
+    RemoveFromAddTabQueue(hWnd);
+    if (g_taskbarList) {
+        g_taskbarList->DeleteTab(hWnd);
+    }
+    g_hiddenWindows.insert(hWnd);
+}
+
+void ShowTab(HWND hWnd) {
+    RemoveFromAddTabQueue(hWnd);
+    if (g_taskbarList) {
+        g_taskbarList->AddTab(hWnd);
+    }
+    g_hiddenWindows.erase(hWnd);
+}
+
+void QueueShowTab(HWND hWnd) {
+    RemoveFromAddTabQueue(hWnd);
+    g_addTabQueue.push_back(hWnd);
+}
+
+// The taskbar adds buttons asynchronously, a delay between them keeps them in
+// order.
+void StartAddTabQueue(UINT firstDelay) {
+    SetTimer(g_msgWndLocal, kTimerAddTabs, firstDelay, nullptr);
+}
+
+void OnAddTabTimer() {
+    while (!g_addTabQueue.empty()) {
+        HWND hWnd = g_addTabQueue.front();
+        g_addTabQueue.erase(g_addTabQueue.begin());
+        if (IsWindow(hWnd)) {
+            ShowTab(hWnd);
+            SetTimer(g_msgWndLocal, kTimerAddTabs, 50, nullptr);
+            return;
+        }
+        g_hiddenWindows.erase(hWnd);
+    }
+
+    KillTimer(g_msgWndLocal, kTimerAddTabs);
+
+    if (g_activateAfterQueue) {
+        HWND hWnd = g_activateAfterQueue;
+        g_activateAfterQueue = nullptr;
+        if (IsWindow(hWnd) && IsWindowVisible(hWnd) && !IsIconic(hWnd)) {
+            SetForegroundWindow(hWnd);
+        }
+    }
+}
+
+////////////////////////////////////////
+// Header windows.
+
+HICON CreateGroupIcon(int size, COLORREF color, WCHAR letter) {
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = size;
+    bmi.bmiHeader.biHeight = -size;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC hdc = CreateCompatibleDC(nullptr);
+    if (!hdc) {
+        return nullptr;
+    }
+
+    // The letter, white on black, used as a coverage mask.
+    void* textBits = nullptr;
+    HBITMAP textBitmap =
+        CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &textBits, nullptr, 0);
+    void* colorBits = nullptr;
+    HBITMAP colorBitmap =
+        CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &colorBits, nullptr, 0);
+    std::vector<BYTE> maskBits(((size + 15) / 16 * 2) * size, 0);
+    HBITMAP maskBitmap = CreateBitmap(size, size, 1, 1, maskBits.data());
+
+    HICON icon = nullptr;
+
+    if (textBitmap && colorBitmap && maskBitmap) {
+        memset(textBits, 0, size * size * 4);
+
+        if (letter) {
+            HGDIOBJ oldBitmap = SelectObject(hdc, textBitmap);
+            HFONT font = CreateFont(-size * 11 / 20, 0, 0, 0, FW_BOLD, FALSE,
+                                    FALSE, FALSE, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                    ANTIALIASED_QUALITY, DEFAULT_PITCH,
+                                    L"Segoe UI");
+            HGDIOBJ oldFont = SelectObject(hdc, font);
+            SetTextColor(hdc, RGB(255, 255, 255));
+            SetBkMode(hdc, TRANSPARENT);
+            RECT rc{0, 0, size, size};
+            DrawText(hdc, &letter, 1, &rc,
+                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(hdc, oldFont);
+            DeleteObject(font);
+            SelectObject(hdc, oldBitmap);
+            GdiFlush();
+        }
+
+        double r = GetRValue(color);
+        double g = GetGValue(color);
+        double b = GetBValue(color);
+        double luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        double fg = luminance > 0.6 ? 0x20 : 0xFF;
+
+        // A rounded square, like the color chip of a Chrome tab group.
+        double margin = size / 8.0;
+        double radius = size / 4.0;
+        double halfSide = (size - 2 * margin) / 2;
+        double center = size / 2.0;
+
+        auto* src = static_cast<const BYTE*>(textBits);
+        auto* dst = static_cast<BYTE*>(colorBits);
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
+                double qx = fabs(x + 0.5 - center) - (halfSide - radius);
+                double qy = fabs(y + 0.5 - center) - (halfSide - radius);
+                double dist = hypot(std::max(qx, 0.0), std::max(qy, 0.0)) +
+                              std::min(std::max(qx, qy), 0.0) - radius;
+                double alpha = std::clamp(0.5 - dist, 0.0, 1.0);
+
+                int i = (y * size + x) * 4;
+                double t = src[i + 1] / 255.0;
+                dst[i + 0] = (BYTE)((b + (fg - b) * t) * alpha);
+                dst[i + 1] = (BYTE)((g + (fg - g) * t) * alpha);
+                dst[i + 2] = (BYTE)((r + (fg - r) * t) * alpha);
+                dst[i + 3] = (BYTE)(255 * alpha);
+            }
+        }
+
+        ICONINFO iconInfo{TRUE, 0, 0, maskBitmap, colorBitmap};
+        icon = CreateIconIndirect(&iconInfo);
+    }
+
+    if (textBitmap) {
+        DeleteObject(textBitmap);
+    }
+    if (colorBitmap) {
+        DeleteObject(colorBitmap);
+    }
+    if (maskBitmap) {
+        DeleteObject(maskBitmap);
+    }
+    DeleteDC(hdc);
+
+    return icon;
+}
+
+void UpdateHeaderIcon(Group* g) {
+    if (!g->header) {
+        return;
+    }
+
+    UINT dpi = GetDpiForSystem();
+    COLORREF color = kColors[g->colorIndex].color;
+    WCHAR letter = g->title.empty() ? L'\0' : towupper(g->title[0]);
+
+    HICON iconBig = CreateGroupIcon(
+        GetSystemMetricsForDpi(SM_CXICON, dpi), color, letter);
+    HICON iconSmall = CreateGroupIcon(
+        GetSystemMetricsForDpi(SM_CXSMICON, dpi), color, letter);
+
+    SendMessage(g->header, WM_SETICON, ICON_BIG, (LPARAM)iconBig);
+    SendMessage(g->header, WM_SETICON, ICON_SMALL, (LPARAM)iconSmall);
+
+    if (g->iconBig) {
+        DestroyIcon(g->iconBig);
+    }
+    if (g->iconSmall) {
+        DestroyIcon(g->iconSmall);
+    }
+    g->iconBig = iconBig;
+    g->iconSmall = iconSmall;
+}
+
+void UpdateHeader(Group* g) {
+    if (!g->header) {
+        return;
+    }
+
+    // Shown in the tooltip, and as the label if labels are shown.
+    std::wstring text = (g == g_expanded ? L"▾ " : L"▸ ") +
+                        GroupDisplayName(g);
+    SetWindowText(g->header, text.c_str());
+
+    DwmInvalidateIconicBitmaps(g->header);
+}
+
+void UpdateAllHeaders() {
+    for (const auto& group : g_groups) {
+        UpdateHeader(group.get());
+    }
+}
+
+// The hover thumbnail of a header: the group name and its windows.
+void SendIconicThumbnail(Group* g, int maxWidth, int maxHeight) {
+    int width = maxWidth;
+    int height = std::min(maxHeight, maxWidth * 10 / 16);
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC hdc = CreateCompatibleDC(nullptr);
+    void* bits = nullptr;
+    HBITMAP bitmap =
+        CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap) {
+        DeleteDC(hdc);
+        return;
+    }
+
+    HGDIOBJ oldBitmap = SelectObject(hdc, bitmap);
+
+    RECT rc{0, 0, width, height};
+    HBRUSH background = CreateSolidBrush(RGB(0x20, 0x20, 0x20));
+    FillRect(hdc, &rc, background);
+    DeleteObject(background);
+
+    int stripe = std::max(4, height / 14);
+    RECT stripeRect{0, 0, width, stripe};
+    HBRUSH stripeBrush = CreateSolidBrush(kColors[g->colorIndex].color);
+    FillRect(hdc, &stripeRect, stripeBrush);
+    DeleteObject(stripeBrush);
+
+    NONCLIENTMETRICS ncm{sizeof(ncm)};
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0,
+                               GetDpiForSystem());
+    LOGFONT titleLogFont = ncm.lfMessageFont;
+    titleLogFont.lfWeight = FW_BOLD;
+    HFONT titleFont = CreateFontIndirect(&titleLogFont);
+    HFONT itemFont = CreateFontIndirect(&ncm.lfMessageFont);
+
+    SetBkMode(hdc, TRANSPARENT);
+    int padding = 8;
+    RECT textRect{padding, stripe + padding / 2, width - padding, height};
+
+    HGDIOBJ oldFont = SelectObject(hdc, titleFont);
+    SetTextColor(hdc, RGB(0xFF, 0xFF, 0xFF));
+    std::wstring name = GroupDisplayName(g);
+    RECT measured = textRect;
+    DrawText(hdc, name.c_str(), -1, &measured,
+             DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_CALCRECT);
+    DrawText(hdc, name.c_str(), -1, &textRect,
+             DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    textRect.top += (measured.bottom - measured.top) + padding / 2;
+
+    SelectObject(hdc, itemFont);
+    SetTextColor(hdc, RGB(0xC8, 0xC8, 0xC8));
+    for (HWND member : g->members) {
+        if (textRect.top >= height) {
+            break;
+        }
+
+        WCHAR title[256];
+        if (!GetWindowText(member, title, ARRAYSIZE(title))) {
+            wcscpy_s(title, L"(untitled)");
+        }
+
+        measured = textRect;
+        DrawText(hdc, title, -1, &measured,
+                 DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_CALCRECT);
+        DrawText(hdc, title, -1, &textRect,
+                 DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        textRect.top += measured.bottom - measured.top;
+    }
+
+    SelectObject(hdc, oldFont);
+    DeleteObject(titleFont);
+    DeleteObject(itemFont);
+    GdiFlush();
+
+    // GDI leaves the alpha channel empty.
+    auto* pixels = static_cast<BYTE*>(bits);
+    for (int i = 0; i < width * height; i++) {
+        pixels[i * 4 + 3] = 0xFF;
+    }
+
+    SelectObject(hdc, oldBitmap);
+    DwmSetIconicThumbnail(g->header, bitmap, 0);
+    DeleteObject(bitmap);
+    DeleteDC(hdc);
+}
+
+void SetHeaderWindowProperties(HWND hWnd, int groupId) {
+    winrt::com_ptr<IPropertyStore> propertyStore;
+    if (FAILED(SHGetPropertyStoreForWindow(hWnd,
+                                           IID_PPV_ARGS(propertyStore.put())))) {
+        return;
+    }
+
+    // A unique app ID gives the header its own taskbar button.
+    WCHAR appId[64];
+    swprintf_s(appId, L"%s%d", kWindowGroupAppIdPrefix, groupId);
+
+    PROPVARIANT pv{};
+    pv.vt = VT_LPWSTR;
+    if (SUCCEEDED(SHStrDup(appId, &pv.pwszVal))) {
+        propertyStore->SetValue(kPKEY_AppUserModel_ID, pv);
+        PropVariantClear(&pv);
+    }
+
+    PROPVARIANT pvPreventPinning{};
+    pvPreventPinning.vt = VT_BOOL;
+    pvPreventPinning.boolVal = VARIANT_TRUE;
+    propertyStore->SetValue(kPKEY_AppUserModel_PreventPinning,
+                            pvPreventPinning);
+
+    propertyStore->Commit();
+}
+
+void CreateHeaderWindow(Group* g) {
+    HWND hWnd = CreateWindowEx(
+        WS_EX_APPWINDOW, kHeaderClass, L"",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, -32000,
+        -32000, 1, 1, nullptr, nullptr, g_hInstance, nullptr);
+    if (!hWnd) {
+        Wh_Log(L"Creating a group header failed: %u", GetLastError());
+        return;
+    }
+
+    SetWindowLongPtr(hWnd, GWLP_USERDATA, (LONG_PTR)g);
+    SetHeaderWindowProperties(hWnd, g->id);
+
+    BOOL value = TRUE;
+    DwmSetWindowAttribute(hWnd, DWMWA_FORCE_ICONIC_REPRESENTATION, &value,
+                          sizeof(value));
+    DwmSetWindowAttribute(hWnd, DWMWA_HAS_ICONIC_BITMAP, &value,
+                          sizeof(value));
+    DwmSetWindowAttribute(hWnd, DWMWA_DISALLOW_PEEK, &value, sizeof(value));
+    DwmSetWindowAttribute(hWnd, DWMWA_EXCLUDED_FROM_PEEK, &value,
+                          sizeof(value));
+
+    g->header = hWnd;
+    UpdateHeaderIcon(g);
+    UpdateHeader(g);
+
+    // Minimized, so that clicking its taskbar button tries to restore it,
+    // which is caught by WM_QUERYOPEN in case the click hook isn't available.
+    ShowWindow(hWnd, SW_SHOWMINNOACTIVE);
+}
+
+////////////////////////////////////////
+// Groups.
+
+void CollapseGroup(Group* g) {
+    if (g_expanded == g) {
+        g_expanded = nullptr;
+    }
+
+    for (HWND member : g->members) {
+        HideTab(member);
+    }
+
+    if (g_activateAfterQueue && GroupOfWindow(g_activateAfterQueue) == g) {
+        g_activateAfterQueue = nullptr;
+    }
+
+    UpdateHeader(g);
+}
+
+HWND GetWindowToActivate(Group* g) {
+    auto canActivate = [](HWND hWnd) {
+        return IsWindow(hWnd) && IsWindowVisible(hWnd) && !IsIconic(hWnd);
+    };
+
+    if (g->lastActive &&
+        std::find(g->members.begin(), g->members.end(), g->lastActive) !=
+            g->members.end() &&
+        canActivate(g->lastActive)) {
+        return g->lastActive;
+    }
+
+    for (HWND member : g->members) {
+        if (canActivate(member)) {
+            return member;
+        }
+    }
+
+    return nullptr;
+}
+
+void ExpandGroup(Group* g, bool activate) {
+    if (g_expanded && g_expanded != g) {
+        CollapseGroup(g_expanded);
+    }
+
+    g_expanded = g;
+
+    // Move the header to the end of the taskbar, followed by the members.
+    for (HWND member : g->members) {
+        HideTab(member);
+    }
+
+    if (g->header && g_taskbarList) {
+        g_taskbarList->DeleteTab(g->header);
+        g_taskbarList->AddTab(g->header);
+    }
+
+    for (HWND member : g->members) {
+        QueueShowTab(member);
+    }
+
+    g_activateAfterQueue = activate ? GetWindowToActivate(g) : nullptr;
+
+    StartAddTabQueue(150);
+    UpdateAllHeaders();
+}
+
+void ToggleGroup(Group* g) {
+    g_lastToggleTick = GetTickCount();
+
+    if (g_expanded == g) {
+        CollapseGroup(g);
+    } else {
+        ExpandGroup(g, true);
+    }
+}
+
+// Destroys the group, bringing back the taskbar buttons of its windows.
+void DestroyGroup(Group* g) {
+    if (g_expanded == g) {
+        g_expanded = nullptr;
+    }
+
+    for (HWND member : g->members) {
+        if (g_hiddenWindows.contains(member) && IsWindow(member)) {
+            ShowTab(member);
+        } else {
+            RemoveFromAddTabQueue(member);
+            g_hiddenWindows.erase(member);
+        }
+    }
+
+    if (g->header) {
+        SetWindowLongPtr(g->header, GWLP_USERDATA, 0);
+        DestroyWindow(g->header);
+        g->header = nullptr;
+    }
+
+    if (g->iconBig) {
+        DestroyIcon(g->iconBig);
+    }
+    if (g->iconSmall) {
+        DestroyIcon(g->iconSmall);
+    }
+
+    std::erase_if(g_groups,
+                  [g](const auto& group) { return group.get() == g; });
+
+    UpdateAllHeaders();
+}
+
+// Removes a window from its group, if any, without touching its taskbar
+// button. A group left empty is destroyed.
+void DetachWindow(HWND hWnd) {
+    Group* g = GroupOfWindow(hWnd);
+    if (!g) {
+        return;
+    }
+
+    std::erase(g->members, hWnd);
+    if (g->lastActive == hWnd) {
+        g->lastActive = nullptr;
+    }
+
+    if (g->members.empty()) {
+        DestroyGroup(g);
+    } else {
+        UpdateHeader(g);
+    }
+}
+
+std::vector<HWND> FilterGroupableWindows(const std::vector<HWND>& windows) {
+    std::vector<HWND> result;
+    for (HWND hWnd : windows) {
+        if (IsWindow(hWnd) && !IsHeaderWindow(hWnd) &&
+            std::find(result.begin(), result.end(), hWnd) == result.end()) {
+            result.push_back(hWnd);
+        }
+    }
+    return result;
+}
+
+Group* CreateGroup(const std::vector<HWND>& windows,
+                   const std::wstring& title,
+                   int colorIndex) {
+    std::vector<HWND> members = FilterGroupableWindows(windows);
+    if (members.empty()) {
+        return nullptr;
+    }
+
+    for (HWND hWnd : members) {
+        DetachWindow(hWnd);
+    }
+
+    auto group = std::make_unique<Group>();
+    group->id = g_nextGroupId++;
+    group->title = title;
+    group->colorIndex = std::clamp(colorIndex, 0, kColorCount - 1);
+    group->members = members;
+    group->lastActive = members.front();
+
+    Group* g = group.get();
+    g_groups.push_back(std::move(group));
+
+    if (g_expanded) {
+        CollapseGroup(g_expanded);
+    }
+
+    g_expanded = g;
+
+    for (HWND member : g->members) {
+        HideTab(member);
+    }
+
+    // The new header appears at the end of the taskbar, followed by the
+    // members.
+    CreateHeaderWindow(g);
+
+    for (HWND member : g->members) {
+        QueueShowTab(member);
+    }
+
+    StartAddTabQueue(250);
+    UpdateAllHeaders();
+
+    return g;
+}
+
+void AddWindowsToGroup(Group* g, const std::vector<HWND>& windows) {
+    for (HWND hWnd : FilterGroupableWindows(windows)) {
+        if (GroupOfWindow(hWnd) == g) {
+            continue;
+        }
+
+        DetachWindow(hWnd);
+        g->members.push_back(hWnd);
+
+        if (g == g_expanded) {
+            // Re-add to place it after the other members.
+            HideTab(hWnd);
+            QueueShowTab(hWnd);
+        } else {
+            HideTab(hWnd);
+        }
+    }
+
+    if (g == g_expanded) {
+        StartAddTabQueue(100);
+        UpdateHeader(g);
+    } else {
+        ExpandGroup(g, false);
+    }
+}
+
+void RemoveWindowFromGroup(HWND hWnd) {
+    DetachWindow(hWnd);
+    if (g_hiddenWindows.contains(hWnd)) {
+        ShowTab(hWnd);
+    }
+}
+
+void ForgetWindow(HWND hWnd) {
+    RemoveFromAddTabQueue(hWnd);
+    g_hiddenWindows.erase(hWnd);
+    if (g_activateAfterQueue == hWnd) {
+        g_activateAfterQueue = nullptr;
+    }
+
+    DetachWindow(hWnd);
+}
+
+void RemoveDeadWindows() {
+    std::vector<HWND> dead;
+    for (const auto& group : g_groups) {
+        for (HWND member : group->members) {
+            if (!IsWindow(member)) {
+                dead.push_back(member);
+            }
+        }
+    }
+
+    for (HWND hWnd : dead) {
+        ForgetWindow(hWnd);
+    }
+}
+
+void OnShellHook(WPARAM code, HWND hWnd) {
+    switch (code) {
+        case HSHELL_WINDOWDESTROYED:
+            ForgetWindow(hWnd);
+            break;
+
+        case HSHELL_WINDOWCREATED:
+            // A hidden window that was hidden and shown again by its app gets
+            // its button back, remove it again.
+            if (g_hiddenWindows.contains(hWnd) &&
+                !std::count(g_addTabQueue.begin(), g_addTabQueue.end(), hWnd)) {
+                SetTimer(g_msgWndLocal, kTimerRehide, 300, nullptr);
+            }
+            break;
+
+        case HSHELL_WINDOWACTIVATED:
+        case HSHELL_RUDEAPPACTIVATED: {
+            Group* g = GroupOfWindow(hWnd);
+            if (!g) {
+                break;
+            }
+
+            g->lastActive = hWnd;
+
+            // Switching to a window of a collapsed group, e.g. with Alt+Tab,
+            // expands its group.
+            if (g != g_expanded && GetTickCount() - g_lastToggleTick > 1000) {
+                ExpandGroup(g, false);
+            }
+            break;
+        }
+    }
+}
+
+void OnRehideTimer() {
+    KillTimer(g_msgWndLocal, kTimerRehide);
+
+    if (!g_taskbarList) {
+        return;
+    }
+
+    for (HWND hWnd : g_hiddenWindows) {
+        if (IsWindow(hWnd) && !std::count(g_addTabQueue.begin(),
+                                          g_addTabQueue.end(), hWnd)) {
+            g_taskbarList->DeleteTab(hWnd);
+        }
+    }
+}
+
+void OnHeaderClick(HWND header, bool ctrl) {
+    Group* g = GroupFromHeader(header);
+    if (!g) {
+        return;
+    }
+
+    ToggleGroup(g);
+}
+
+////////////////////////////////////////
+// Window procedures and the thread.
+
+LRESULT CALLBACK HeaderWndProc(HWND hWnd,
+                               UINT uMsg,
+                               WPARAM wParam,
+                               LPARAM lParam) {
+    auto* g = reinterpret_cast<Group*>(GetWindowLongPtr(hWnd, GWLP_USERDATA));
+
+    switch (uMsg) {
+        case WM_QUERYOPEN:
+            // Stay minimized, treat the restore attempt as a click.
+            PostMessage(hWnd, kMsgHeaderActivated, 0, 0);
+            return FALSE;
+
+        case WM_SYSCOMMAND:
+            switch (wParam & 0xFFF0) {
+                case SC_RESTORE:
+                case SC_MAXIMIZE:
+                    PostMessage(hWnd, kMsgHeaderActivated, 0, 0);
+                    return 0;
+                case SC_MOVE:
+                case SC_SIZE:
+                    return 0;
+            }
+            break;
+
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) != WA_INACTIVE) {
+                PostMessage(hWnd, kMsgHeaderActivated, 0, 0);
+            }
+            break;
+
+        case WM_SIZE:
+            if (wParam != SIZE_MINIMIZED) {
+                PostMessage(hWnd, kMsgHeaderReminimize, 0, 0);
+            }
+            break;
+
+        case kMsgHeaderReminimize:
+            if (!IsIconic(hWnd)) {
+                ShowWindow(hWnd, SW_SHOWMINNOACTIVE);
+            }
+            return 0;
+
+        case kMsgHeaderActivated:
+            if (g && GetTickCount() - g_lastToggleTick > 500) {
+                ToggleGroup(g);
+            }
+            return 0;
+
+        case WM_CLOSE:
+            // Closing the header ungroups its windows.
+            if (g) {
+                DestroyGroup(g);
+            } else {
+                DestroyWindow(hWnd);
+            }
+            return 0;
+
+        case WM_DWMSENDICONICTHUMBNAIL:
+            if (g) {
+                SendIconicThumbnail(g, HIWORD(lParam), LOWORD(lParam));
+            }
+            return 0;
+    }
+
+    return DefWindowProc(hWnd, uMsg, wParam, lParam);
+}
+
+void Shutdown(HWND hWnd) {
+    g_msgWnd = nullptr;
+
+    KillTimer(hWnd, kTimerAddTabs);
+    KillTimer(hWnd, kTimerHousekeeping);
+    KillTimer(hWnd, kTimerRehide);
+
+    g_addTabQueue.clear();
+    g_activateAfterQueue = nullptr;
+
+    while (!g_groups.empty()) {
+        DestroyGroup(g_groups.back().get());
+    }
+
+    // Hidden windows which are no longer in a group, just in case.
+    for (HWND hidden : std::vector<HWND>(g_hiddenWindows.begin(),
+                                         g_hiddenWindows.end())) {
+        if (IsWindow(hidden)) {
+            ShowTab(hidden);
+        }
+    }
+    g_hiddenWindows.clear();
+
+    DeregisterShellHookWindow(hWnd);
+    DestroyWindow(hWnd);
+    PostQuitMessage(0);
+}
+
+LRESULT CALLBACK MsgWndProc(HWND hWnd,
+                            UINT uMsg,
+                            WPARAM wParam,
+                            LPARAM lParam) {
+    if (uMsg == g_shellHookMsg && g_shellHookMsg) {
+        OnShellHook(wParam, reinterpret_cast<HWND>(lParam));
+        return 0;
+    }
+
+    switch (uMsg) {
+        case kMsgHeaderClick:
+            OnHeaderClick(reinterpret_cast<HWND>(wParam), lParam != 0);
+            return 0;
+
+        case kMsgQuit:
+            Shutdown(hWnd);
+            return 0;
+
+        case WM_TIMER:
+            switch (wParam) {
+                case kTimerAddTabs:
+                    OnAddTabTimer();
+                    break;
+                case kTimerHousekeeping:
+                    RemoveDeadWindows();
+                    break;
+                case kTimerRehide:
+                    OnRehideTimer();
+                    break;
+            }
+            return 0;
+    }
+
+    return DefWindowProc(hWnd, uMsg, wParam, lParam);
+}
+
+DWORD WINAPI ThreadProc(void* parameter) {
+    HANDLE readyEvent = static_cast<HANDLE>(parameter);
+
+    HRESULT hrCoInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    ITaskbarList* taskbarList = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TaskbarList, nullptr,
+                                   CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&taskbarList)))) {
+        if (FAILED(taskbarList->HrInit())) {
+            taskbarList->Release();
+            taskbarList = nullptr;
+        }
+    }
+
+    if (!taskbarList) {
+        Wh_Log(L"Creating ITaskbarList failed");
+    }
+
+    g_taskbarList = taskbarList;
+
+    WNDCLASSEX wc{sizeof(wc)};
+    wc.lpfnWndProc = MsgWndProc;
+    wc.hInstance = g_hInstance;
+    wc.lpszClassName = kMsgClass;
+    RegisterClassEx(&wc);
+
+    wc.lpfnWndProc = HeaderWndProc;
+    wc.lpszClassName = kHeaderClass;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassEx(&wc);
+
+    // A hidden top-level window, can't be message-only to receive shell hook
+    // messages.
+    HWND msgWnd = CreateWindowEx(WS_EX_TOOLWINDOW, kMsgClass, nullptr, WS_POPUP,
+                                 0, 0, 0, 0, nullptr, nullptr, g_hInstance,
+                                 nullptr);
+    if (msgWnd) {
+        g_msgWndLocal = msgWnd;
+        g_shellHookMsg = RegisterWindowMessage(L"SHELLHOOK");
+        RegisterShellHookWindow(msgWnd);
+        SetTimer(msgWnd, kTimerHousekeeping, 2000, nullptr);
+        g_msgWnd = msgWnd;
+    }
+
+    SetEvent(readyEvent);
+
+    if (msgWnd) {
+        MSG msg;
+        while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+        }
+    }
+
+    g_msgWndLocal = nullptr;
+
+    UnregisterClass(kHeaderClass, g_hInstance);
+    UnregisterClass(kMsgClass, g_hInstance);
+
+    if (g_taskbarList) {
+        g_taskbarList->Release();
+        g_taskbarList = nullptr;
+    }
+
+    if (SUCCEEDED(hrCoInit)) {
+        CoUninitialize();
+    }
+
+    return 0;
+}
+
+void Start() {
+    if (g_thread) {
+        return;
+    }
+
+    if (!CanGetTaskItemWindows()) {
+        Wh_Log(L"Window groups are unavailable: missing taskbar symbols");
+        return;
+    }
+
+    GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                          GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                      reinterpret_cast<PCWSTR>(&Start), &g_hInstance);
+
+    HANDLE readyEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    g_thread = CreateThread(nullptr, 0, ThreadProc, readyEvent, 0, nullptr);
+    if (g_thread) {
+        WaitForSingleObject(readyEvent, 5000);
+    }
+    CloseHandle(readyEvent);
+}
+
+void Stop() {
+    if (!g_thread) {
+        return;
+    }
+
+    HWND msgWnd = g_msgWnd;
+    if (msgWnd) {
+        PostMessage(msgWnd, kMsgQuit, 0, 0);
+    }
+
+    WaitForSingleObject(g_thread, 10000);
+    CloseHandle(g_thread);
+    g_thread = nullptr;
+}
+
+// Called from the taskbar thread on a click on a taskbar button. Returns true
+// if the click was handled and the default action must be skipped.
+bool OnTaskbarClick(PVOID taskGroup, PVOID taskItem) {
+    HWND msgWnd = g_msgWnd;
+    if (!msgWnd) {
+        return false;
+    }
+
+    std::vector<HWND> windows = GetTaskbarButtonWindows(taskGroup, taskItem);
+    if (windows.empty()) {
+        return false;
+    }
+
+    bool ctrl = GetKeyState(VK_CONTROL) < 0;
+    bool shift = GetKeyState(VK_SHIFT) < 0;
+    bool alt = GetKeyState(VK_MENU) < 0;
+    bool ctrlOnly = ctrl && !shift && !alt;
+
+    for (HWND hWnd : windows) {
+        if (IsHeaderWindow(hWnd)) {
+            PostMessage(msgWnd, kMsgHeaderClick, reinterpret_cast<WPARAM>(hWnd),
+                        ctrlOnly);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+}  // namespace WindowGroups
+
+thread_local bool g_inTaskListWndHandleClick;
+
+using CTaskListWnd_HandleClick_t = long(WINAPI*)(PVOID pThis,
+                                                 PVOID taskGroup,
+                                                 PVOID taskItem,
+                                                 PVOID launcherOptions);
+CTaskListWnd_HandleClick_t CTaskListWnd_HandleClick_Original;
+long WINAPI CTaskListWnd_HandleClick_Hook(PVOID pThis,
+                                          PVOID taskGroup,
+                                          PVOID taskItem,
+                                          PVOID launcherOptions) {
+    Wh_Log(L">");
+
+    if (WindowGroups::OnTaskbarClick(taskGroup, taskItem)) {
+        return S_OK;
+    }
+
+    g_inTaskListWndHandleClick = true;
+    long ret = CTaskListWnd_HandleClick_Original(pThis, taskGroup, taskItem,
+                                                 launcherOptions);
+    g_inTaskListWndHandleClick = false;
+
+    return ret;
+}
+
+using CTaskListWnd__HandleClick_t = void(WINAPI*)(PVOID pThis,
+                                                  PVOID taskBtnGroup,
+                                                  int index,
+                                                  int clickAction,
+                                                  int param4,
+                                                  int param5);
+CTaskListWnd__HandleClick_t CTaskListWnd__HandleClick_Original;
+void WINAPI CTaskListWnd__HandleClick_Hook(PVOID pThis,
+                                           PVOID taskBtnGroup,
+                                           int index,
+                                           int clickAction,
+                                           int param4,
+                                           int param5) {
+    Wh_Log(L"> index=%d, clickAction=%d", index, clickAction);
+
+    // Already handled by the HandleClick hook on Windows 11.
+    if (!g_inTaskListWndHandleClick && taskBtnGroup) {
+        PVOID taskGroup = CTaskBtnGroup_GetGroup_Original(taskBtnGroup);
+        PVOID taskItem = index >= 0 && CTaskBtnGroup_GetTaskItem_Original
+                             ? CTaskBtnGroup_GetTaskItem_Original(taskBtnGroup,
+                                                                  index)
+                             : nullptr;
+        if (WindowGroups::OnTaskbarClick(taskGroup, taskItem)) {
+            return;
+        }
+    }
+
+    CTaskListWnd__HandleClick_Original(pThis, taskBtnGroup, index, clickAction,
+                                       param4, param5);
+}
+
 VS_FIXEDFILEINFO* GetModuleVersionInfo(HMODULE hModule, UINT* puPtrLen) {
     void* pFixedFileInfo = nullptr;
     UINT uPtrLen = 0;
@@ -2280,6 +3424,19 @@ bool HookTaskbarSymbols() {
                 nullptr,
                 true,
             },
+            {
+                // Windows 11.
+                {LR"(public: virtual long __cdecl CTaskListWnd::HandleClick(struct ITaskGroup *,struct ITaskItem *,struct winrt::Windows::System::LauncherOptions const &))"},
+                &CTaskListWnd_HandleClick_Original,
+                CTaskListWnd_HandleClick_Hook,
+                true,
+            },
+            {
+                {LR"(protected: void __cdecl CTaskListWnd::_HandleClick(struct ITaskBtnGroup *,int,enum CTaskListWnd::eCLICKACTION,int,int))"},
+                &CTaskListWnd__HandleClick_Original,
+                CTaskListWnd__HandleClick_Hook,
+                true,
+            },
     };
 
     HMODULE module;
@@ -2491,20 +3648,28 @@ void Wh_ModAfterInit() {
     if (!g_explorerPatcherInitialized) {
         HandleLoadedExplorerPatcher();
     }
+
+    if (g_settings.windowGroups) {
+        WindowGroups::Start();
+    }
 }
 
 void Wh_ModUninit() {
     Wh_Log(L">");
+
+    WindowGroups::Stop();
 }
 
 BOOL Wh_ModSettingsChanged(BOOL* bReload) {
     Wh_Log(L">");
 
     bool prevOldTaskbarOnWin11 = g_settings.oldTaskbarOnWin11;
+    bool prevWindowGroups = g_settings.windowGroups;
 
     LoadSettings();
 
-    *bReload = g_settings.oldTaskbarOnWin11 != prevOldTaskbarOnWin11;
+    *bReload = g_settings.oldTaskbarOnWin11 != prevOldTaskbarOnWin11 ||
+               g_settings.windowGroups != prevWindowGroups;
 
     return TRUE;
 }
