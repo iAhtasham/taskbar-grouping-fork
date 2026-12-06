@@ -14,6 +14,10 @@ The reason for groups: when you work on one project at a time, but each project
 has several windows (an editor, a terminal, a browser...), you can keep each
 project's windows together and only show the project you're working on.
 
+![Selecting windows with Ctrl+click, pressing G to group them, then expanding and collapsing groups](demo.gif)
+
+*Ctrl+click buttons to select them, press **G** to group them, then click a group's header to expand or collapse it.*
+
 ```
 Collapsed:   [Start] [Mail] [■ Project A] [■ Project B] [Music]
 

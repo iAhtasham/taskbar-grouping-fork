@@ -48,8 +48,8 @@ project together and only show the project you're working on:
   Collapsed windows stay open and stay in Alt+Tab, only their taskbar buttons
   are hidden.
 * Ctrl+click a header to rename the group or change its color, or to add the
-  selected windows to it, or to ungroup. Closing the header
-  (right-click > Close window) also ungroups.
+  selected windows to it, or to ungroup. Right-click a header > **Ungroup**
+  (or Close window) also ungroups.
 * **Drag** a button right after a group's header or between its windows to add
   it to the group. Drag a window away from its group to remove it.
 * Switching to a window of a collapsed group, e.g. with Alt+Tab, expands it.
@@ -2197,6 +2197,10 @@ constexpr int kColorCount = ARRAYSIZE(kColors);
 constexpr PROPERTYKEY kPKEY_AppUserModel_ID = {
     {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
     5};
+// PKEY_Title
+constexpr PROPERTYKEY kPKEY_Title = {
+    {0xF29F85E0, 0x4FF9, 0x1068, {0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9}},
+    2};
 constexpr PROPERTYKEY kPKEY_AppUserModel_PreventPinning = {
     {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
     9};
@@ -2352,12 +2356,27 @@ void ShowMemberTab(Group* g, HWND hWnd) {
     ShowTab(hWnd);
 }
 
+// Moves a new group's header button right before its first member. Placing it
+// when the header window is created isn't reliable (its button can be added
+// at the end of the taskbar), so it's moved again once the button exists, the
+// same way member buttons are moved.
+void PlaceHeaderTab(Group* g) {
+    if (!g->header || g->members.empty() || !g_taskbarList) {
+        return;
+    }
+    SetButtonPlacement(g->header, {g->members.front()}, /*before=*/true);
+    g_taskbarList->DeleteTab(g->header);
+    g_taskbarList->AddTab(g->header);
+}
+
 void OnAddTabTimer() {
     while (!g_addTabQueue.empty()) {
         HWND hWnd = g_addTabQueue.front();
         g_addTabQueue.erase(g_addTabQueue.begin());
         if (IsWindow(hWnd)) {
-            if (Group* g = GroupOfWindow(hWnd)) {
+            if (Group* g = GroupFromHeader(hWnd)) {
+                PlaceHeaderTab(g);
+            } else if (Group* g = GroupOfWindow(hWnd)) {
                 ShowMemberTab(g, hWnd);
             } else {
                 ShowTab(hWnd);
@@ -2585,6 +2604,145 @@ void SendIconicThumbnail(Group* g, int maxWidth, int maxHeight) {
     DeleteDC(hdc);
 }
 
+////////////////////////////////////////
+// "Ungroup" in the header's own right-click (jump) list.
+//
+// The header has its own app ID, so it gets its own jump list: a single
+// "Ungroup" task is added to it, next to the native "Close window". A jump
+// list task can only launch a command, so the task's command line carries a
+// marker with the header window, and the launch is caught (CreateProcess hook
+// below) and turned into closing the header, which ungroups.
+
+constexpr WCHAR kUngroupMarker[] = L"/windhawk-window-group-ungroup:";
+
+void SetHeaderJumpList(HWND hWnd, PCWSTR appId) {
+    winrt::com_ptr<ICustomDestinationList> list;
+    if (FAILED(CoCreateInstance(CLSID_DestinationList, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(list.put())))) {
+        return;
+    }
+    list->SetAppID(appId);
+
+    UINT minSlots;
+    winrt::com_ptr<IObjectArray> removed;
+    if (FAILED(list->BeginList(&minSlots, IID_PPV_ARGS(removed.put())))) {
+        return;
+    }
+
+    winrt::com_ptr<IObjectCollection> tasks;
+    winrt::com_ptr<IShellLinkW> link;
+    if (FAILED(CoCreateInstance(CLSID_EnumerableObjectCollection, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(tasks.put()))) ||
+        FAILED(CoCreateInstance(CLSID_ShellLink, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(link.put())))) {
+        list->AbortList();
+        return;
+    }
+
+    // If the launch is ever not caught, this command does nothing.
+    WCHAR system[MAX_PATH];
+    GetSystemDirectory(system, ARRAYSIZE(system));
+    WCHAR target[MAX_PATH];
+    swprintf_s(target, L"%s\\cmd.exe", system);
+    WCHAR args[96];
+    swprintf_s(args, L"/c exit %s%llX", kUngroupMarker,
+               (unsigned long long)(ULONG_PTR)hWnd);
+    WCHAR icon[MAX_PATH];
+    swprintf_s(icon, L"%s\\shell32.dll", system);
+
+    link->SetPath(target);
+    link->SetArguments(args);
+    link->SetIconLocation(icon, 293);
+    link->SetShowCmd(SW_SHOWMINNOACTIVE);
+
+    if (auto store = link.try_as<IPropertyStore>()) {
+        PROPVARIANT title{};
+        title.vt = VT_LPWSTR;
+        if (SUCCEEDED(SHStrDup(L"Ungroup", &title.pwszVal))) {
+            store->SetValue(kPKEY_Title, title);
+            store->Commit();
+            PropVariantClear(&title);
+        }
+    }
+
+    tasks->AddObject(link.get());
+    if (auto array = tasks.try_as<IObjectArray>()) {
+        list->AddUserTasks(array.get());
+    }
+    list->CommitList();
+}
+
+void DeleteHeaderJumpList(int groupId) {
+    WCHAR appId[64];
+    swprintf_s(appId, L"%s%d", kWindowGroupAppIdPrefix, groupId);
+    winrt::com_ptr<ICustomDestinationList> list;
+    if (SUCCEEDED(CoCreateInstance(CLSID_DestinationList, nullptr,
+                                   CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(list.put())))) {
+        list->DeleteList(appId);
+    }
+}
+
+// True if the command line is our "Ungroup" task: the header it names is
+// closed (which ungroups it) and nothing is launched.
+bool HandleUngroupCommand(PCWSTR commandLine) {
+    if (!commandLine) {
+        return false;
+    }
+    PCWSTR marker = wcsstr(commandLine, kUngroupMarker);
+    if (!marker) {
+        return false;
+    }
+    HWND hWnd = (HWND)(ULONG_PTR)wcstoull(
+        marker + ARRAYSIZE(kUngroupMarker) - 1, nullptr, 16);
+    WCHAR className[64];
+    if (hWnd && IsWindow(hWnd) &&
+        GetClassName(hWnd, className, ARRAYSIZE(className)) &&
+        wcscmp(className, kHeaderClass) == 0) {
+        PostMessage(hWnd, WM_CLOSE, 0, 0);
+    }
+    return true;
+}
+
+using CreateProcessInternalW_t = BOOL(WINAPI*)(HANDLE,
+                                               LPCWSTR,
+                                               LPWSTR,
+                                               LPSECURITY_ATTRIBUTES,
+                                               LPSECURITY_ATTRIBUTES,
+                                               BOOL,
+                                               DWORD,
+                                               LPVOID,
+                                               LPCWSTR,
+                                               LPSTARTUPINFOW,
+                                               LPPROCESS_INFORMATION,
+                                               PHANDLE);
+CreateProcessInternalW_t CreateProcessInternalW_Original;
+BOOL WINAPI CreateProcessInternalW_Hook(HANDLE hUserToken,
+                                        LPCWSTR lpApplicationName,
+                                        LPWSTR lpCommandLine,
+                                        LPSECURITY_ATTRIBUTES lpProcessAttributes,
+                                        LPSECURITY_ATTRIBUTES lpThreadAttributes,
+                                        BOOL bInheritHandles,
+                                        DWORD dwCreationFlags,
+                                        LPVOID lpEnvironment,
+                                        LPCWSTR lpCurrentDirectory,
+                                        LPSTARTUPINFOW lpStartupInfo,
+                                        LPPROCESS_INFORMATION lpProcessInformation,
+                                        PHANDLE hNewToken) {
+    if (HandleUngroupCommand(lpCommandLine)) {
+        // "Cancelled" makes the shell skip its error message.
+        SetLastError(ERROR_CANCELLED);
+        return FALSE;
+    }
+    return CreateProcessInternalW_Original(
+        hUserToken, lpApplicationName, lpCommandLine, lpProcessAttributes,
+        lpThreadAttributes, bInheritHandles, dwCreationFlags, lpEnvironment,
+        lpCurrentDirectory, lpStartupInfo, lpProcessInformation, hNewToken);
+}
+
 void SetHeaderWindowProperties(HWND hWnd, int groupId) {
     winrt::com_ptr<IPropertyStore> propertyStore;
     if (FAILED(SHGetPropertyStoreForWindow(hWnd,
@@ -2610,6 +2768,8 @@ void SetHeaderWindowProperties(HWND hWnd, int groupId) {
                             pvPreventPinning);
 
     propertyStore->Commit();
+
+    SetHeaderJumpList(hWnd, appId);
 }
 
 void CreateHeaderWindow(Group* g) {
@@ -2742,6 +2902,7 @@ void DestroyGroup(Group* g) {
     }
 
     if (g->header) {
+        DeleteHeaderJumpList(g->id);
         SetWindowLongPtr(g->header, GWLP_USERDATA, 0);
         if (g_msgWndLocal && g_msgWnd) {
             g_headersToDestroy.push_back(g->header);
@@ -2834,6 +2995,10 @@ Group* CreateGroup(const std::vector<HWND>& windows,
     // right after it.
     CreateHeaderWindow(g);
 
+    // The header first, then the others right after it, in order.
+    if (g->header) {
+        QueueShowTab(g->header);
+    }
     for (size_t i = 1; i < g->members.size(); i++) {
         QueueShowTab(g->members[i]);
     }
@@ -4999,6 +5164,15 @@ BOOL Wh_ModInit() {
     WindhawkUtils::SetFunctionHook(kernelBaseCompareStringOrdinal,
                                    CompareStringOrdinal_Hook,
                                    &CompareStringOrdinal_Original);
+
+    auto pCreateProcessInternalW =
+        (WindowGroups::CreateProcessInternalW_t)GetProcAddress(
+            kernelBaseModule, "CreateProcessInternalW");
+    if (pCreateProcessInternalW) {
+        WindhawkUtils::SetFunctionHook(
+            pCreateProcessInternalW, WindowGroups::CreateProcessInternalW_Hook,
+            &WindowGroups::CreateProcessInternalW_Original);
+    }
 
     WindhawkUtils::SetFunctionHook(DPA_InsertPtr, DPA_InsertPtr_Hook,
                                    &DPA_InsertPtr_Original);
