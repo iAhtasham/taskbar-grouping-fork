@@ -2,7 +2,7 @@
 // @id              taskbar-grouping-fork
 // @name            Disable grouping on the taskbar - Fork
 // @description     Causes a separate button to be created on the taskbar for each new window
-// @version         1.3.12
+// @version         1.4.0
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
@@ -33,6 +33,25 @@ Also, custom groups can be configured in the settings. For example, you can
 choose to group Paint and Notepad:
 
 ![Custom groups](https://i.imgur.com/moj4nOV.png)
+
+## Window groups
+
+Chrome-like groups for taskbar buttons, e.g. to keep the windows of each
+project together and only show the project you're working on:
+
+* **Ctrl+click** taskbar buttons to select windows (the buttons flash), then
+  release Ctrl to create a group with an optional name and color.
+* Or **right-click** a button and choose "Add to new group" or "Add to group".
+  The regular jump list is the "Show jump list" item of this menu.
+* Each group has a header button with the group's color. **Click** it to expand
+  the group, which collapses all other groups. Click it again to collapse it.
+  Collapsed windows stay open and stay in Alt+Tab, only their taskbar buttons
+  are hidden.
+* Ctrl+click a header to rename the group or change its color, or to add the
+  selected windows to it. Right-click it or close it to ungroup.
+* Switching to a window of a collapsed group, e.g. with Alt+Tab, expands it.
+
+Groups are kept in memory, and are lost when Explorer restarts.
 
 **Note:** After enabling the mod, the relevant windows must be reopened to apply
 the grouping settings.
