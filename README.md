@@ -85,6 +85,10 @@ Chrome.
 When you ungroup, the windows come back where the header was. A group is
 removed automatically when all of its windows are closed.
 
+The expanded group is **underlined** in its color, from its header to its last
+window, like the line under a Chrome tab group. The header's icon is a plain
+square in the group's color.
+
 Hovering over a header shows a preview with the group name and the titles of
 its windows. If taskbar labels are shown, the header's label is the group name,
 with ▸ for a collapsed group and ▾ for an expanded one. A group with no name is
@@ -94,10 +98,12 @@ labeled by its window count, for example "3 windows".
 
 The original mod's settings are unchanged (pinned items mode, placing ungrouped
 items together, window icons, custom groups, excluded programs, grouping mode,
-the old taskbar on Windows 11). One setting is new:
+the old taskbar on Windows 11). Two settings are new:
 
 - **Window groups** (on by default): turns the window groups feature on or off.
   Changing it reloads the mod.
+- **Window groups underline** (on by default): draws the line under the
+  expanded group.
 
 ## Installing
 
@@ -230,6 +236,15 @@ is released, then applies Chrome's rules:
   collapsed.
 
 A timer also prunes windows that no longer exist every 2 seconds.
+
+**Underline.** The Windows 11 taskbar can't color its own buttons, so the line
+is drawn in a separate transparent window, owned by the taskbar so that it
+stays above it, and transparent to clicks. To find the buttons, the mod asks
+the taskbar for each window's button rectangle, by sending it the
+`HSHELL_GETMINRECT` shell hook message, the same query Windows uses for the
+minimize animation. This works because the mod runs in the same process as
+the taskbar, which can write the answer straight into the mod's structure. The
+line is updated every 150 ms to follow the buttons as they move.
 
 **Unloading.** When the mod is disabled or unloaded, every group is destroyed:
 all hidden buttons come back, and the header windows are destroyed. Then the

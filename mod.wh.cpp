@@ -138,6 +138,11 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
     Releasing Ctrl cancels the selection. Each group gets a header button: clicking it expands the group and
     collapses the other groups. Collapsed windows stay open, only their taskbar
     buttons are hidden.
+- windowGroupsUnderline: true
+  $name: Window groups underline
+  $description: >-
+    Draw a line in the group's color under the buttons of the expanded group,
+    like the line under a Chrome tab group.
 - oldTaskbarOnWin11: false
   $name: Customize the old taskbar on Windows 11
   $description: >-
@@ -205,6 +210,7 @@ struct {
     std::unordered_map<std::wstring, int> customGroupProgramItems;
     GroupingMode groupingMode;
     bool windowGroups;
+    bool windowGroupsUnderline;
     bool oldTaskbarOnWin11;
 } g_settings;
 
@@ -2061,6 +2067,7 @@ enum : UINT_PTR {
     kTimerCtrlRelease,
     kTimerDestroyHeaders,
     kTimerDragEnd,
+    kTimerUnderline,
 };
 
 struct GroupColor {
@@ -3448,6 +3455,194 @@ void OnHeaderClick(HWND header, bool ctrl) {
 }
 
 ////////////////////////////////////////
+// Underline: a line in the group's color under an expanded group's buttons,
+// like the line under the tabs of a Chrome tab group.
+
+constexpr WCHAR kUnderlineClass[] = L"Windhawk_WindowGroupUnderline";
+
+HWND g_underlineWnd;
+RECT g_underlineRect;
+COLORREF g_underlineColor;
+
+struct ShellHookInfo {
+    HWND hwnd;
+    RECT rc;
+};
+
+HWND GetTaskbandWindow() {
+    static HWND taskbandWnd;
+    if (taskbandWnd && IsWindow(taskbandWnd)) {
+        return taskbandWnd;
+    }
+
+    HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+    taskbandWnd =
+        hTaskbarWnd ? (HWND)GetProp(hTaskbarWnd, L"TaskbandHWND") : nullptr;
+    return taskbandWnd;
+}
+
+// Asks the taskbar where a window's button is, the same way Windows does for
+// the minimize animation.
+bool GetTaskbarButtonRect(HWND hWnd, RECT* rect) {
+    HWND taskbandWnd = GetTaskbandWindow();
+    if (!taskbandWnd || !g_shellHookMsg) {
+        return false;
+    }
+
+    // Same process, so the taskbar can write to the structure directly.
+    ShellHookInfo info{hWnd, {}};
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeout(taskbandWnd, g_shellHookMsg, HSHELL_GETMINRECT,
+                            reinterpret_cast<LPARAM>(&info), SMTO_ABORTIFHUNG,
+                            200, &result) ||
+        !result || IsRectEmpty(&info.rc)) {
+        return false;
+    }
+
+    *rect = info.rc;
+    return true;
+}
+
+void HideUnderline() {
+    if (g_underlineWnd && IsWindowVisible(g_underlineWnd)) {
+        ShowWindow(g_underlineWnd, SW_HIDE);
+    }
+    g_underlineRect = {};
+}
+
+void DrawUnderline(const RECT& rect, COLORREF color) {
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0) {
+        HideUnderline();
+        return;
+    }
+
+    if (!g_underlineWnd) {
+        HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+        // Owned by the taskbar to stay above it. Layered and transparent for
+        // clicks, so it doesn't get in the way.
+        g_underlineWnd = CreateWindowEx(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+                WS_EX_NOACTIVATE,
+            kUnderlineClass, nullptr, WS_POPUP, 0, 0, 0, 0, hTaskbarWnd,
+            nullptr, g_hInstance, nullptr);
+        if (!g_underlineWnd) {
+            return;
+        }
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screenDc = GetDC(nullptr);
+    HDC hdc = CreateCompatibleDC(screenDc);
+    void* bits = nullptr;
+    HBITMAP bitmap =
+        CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap) {
+        DeleteDC(hdc);
+        ReleaseDC(nullptr, screenDc);
+        return;
+    }
+
+    // A line with round ends, anti-aliased, premultiplied alpha.
+    double r = GetRValue(color);
+    double g = GetGValue(color);
+    double b = GetBValue(color);
+    double radius = height / 2.0;
+    auto* dst = static_cast<BYTE*>(bits);
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            double px = x + 0.5;
+            double py = y + 0.5 - radius;
+            double cx = std::clamp(px, radius, width - radius);
+            double dist = hypot(px - cx, py) - radius;
+            double alpha = std::clamp(0.5 - dist, 0.0, 1.0);
+
+            int i = (y * width + x) * 4;
+            dst[i + 0] = (BYTE)(b * alpha);
+            dst[i + 1] = (BYTE)(g * alpha);
+            dst[i + 2] = (BYTE)(r * alpha);
+            dst[i + 3] = (BYTE)(255 * alpha);
+        }
+    }
+
+    HGDIOBJ oldBitmap = SelectObject(hdc, bitmap);
+    POINT position{rect.left, rect.top};
+    SIZE size{width, height};
+    POINT source{0, 0};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(g_underlineWnd, screenDc, &position, &size, hdc,
+                        &source, 0, &blend, ULW_ALPHA);
+    SelectObject(hdc, oldBitmap);
+
+    DeleteObject(bitmap);
+    DeleteDC(hdc);
+    ReleaseDC(nullptr, screenDc);
+
+    if (!IsWindowVisible(g_underlineWnd)) {
+        ShowWindow(g_underlineWnd, SW_SHOWNOACTIVATE);
+    }
+
+    g_underlineRect = rect;
+    g_underlineColor = color;
+}
+
+// Called on a timer, to follow the buttons as they move.
+void UpdateUnderline() {
+    Group* g = g_expanded;
+    if (!g_settings.windowGroupsUnderline || !g || !g->header) {
+        HideUnderline();
+        return;
+    }
+
+    RECT span;
+    if (!GetTaskbarButtonRect(g->header, &span)) {
+        HideUnderline();
+        return;
+    }
+
+    for (HWND member : g->members) {
+        if (g_hiddenWindows.contains(member) ||
+            std::count(g_addTabQueue.begin(), g_addTabQueue.end(), member)) {
+            continue;
+        }
+
+        RECT rect;
+        if (GetTaskbarButtonRect(member, &rect)) {
+            span.left = std::min(span.left, rect.left);
+            span.right = std::max(span.right, rect.right);
+            span.bottom = std::max(span.bottom, rect.bottom);
+        }
+    }
+
+    UINT dpi = GetDpiForWindow(GetTaskbandWindow());
+    if (!dpi) {
+        dpi = GetDpiForSystem();
+    }
+    int thickness = std::max(2, MulDiv(3, dpi, 96));
+    int inset = MulDiv(4, dpi, 96);
+
+    // At the bottom edge of the buttons.
+    RECT line{span.left + inset, span.bottom - thickness, span.right - inset,
+              span.bottom};
+
+    COLORREF color = kColors[g->colorIndex].color;
+    if (EqualRect(&line, &g_underlineRect) && color == g_underlineColor &&
+        g_underlineWnd && IsWindowVisible(g_underlineWnd)) {
+        return;
+    }
+
+    DrawUnderline(line, color);
+}
+
+////////////////////////////////////////
 // Window procedures and the thread.
 
 LRESULT CALLBACK HeaderWndProc(HWND hWnd,
@@ -3547,6 +3742,12 @@ void Shutdown(HWND hWnd) {
     KillTimer(hWnd, kTimerDragEnd);
     g_pendingButtonMoves.clear();
 
+    KillTimer(hWnd, kTimerUnderline);
+    if (g_underlineWnd) {
+        DestroyWindow(g_underlineWnd);
+        g_underlineWnd = nullptr;
+    }
+
     KillTimer(hWnd, kTimerDestroyHeaders);
     for (HWND header : g_headersToDestroy) {
         DestroyWindow(header);
@@ -3609,6 +3810,9 @@ LRESULT CALLBACK MsgWndProc(HWND hWnd,
                 case kTimerDragEnd:
                     OnDragEndTimer();
                     break;
+                case kTimerUnderline:
+                    UpdateUnderline();
+                    break;
                 case kTimerDestroyHeaders:
                     KillTimer(hWnd, kTimerDestroyHeaders);
                     for (HWND header : g_headersToDestroy) {
@@ -3660,6 +3864,11 @@ DWORD WINAPI ThreadProc(void* parameter) {
     wc.style = CS_DROPSHADOW;
     RegisterClassEx(&wc);
 
+    wc.lpfnWndProc = DefWindowProc;
+    wc.lpszClassName = kUnderlineClass;
+    wc.style = 0;
+    RegisterClassEx(&wc);
+
     // A hidden top-level window, can't be message-only to receive shell hook
     // messages.
     HWND msgWnd = CreateWindowEx(WS_EX_TOOLWINDOW, kMsgClass, nullptr, WS_POPUP,
@@ -3670,6 +3879,7 @@ DWORD WINAPI ThreadProc(void* parameter) {
         g_shellHookMsg = RegisterWindowMessage(L"SHELLHOOK");
         RegisterShellHookWindow(msgWnd);
         SetTimer(msgWnd, kTimerHousekeeping, 2000, nullptr);
+        SetTimer(msgWnd, kTimerUnderline, 150, nullptr);
         g_msgWnd = msgWnd;
     }
 
@@ -3690,6 +3900,7 @@ DWORD WINAPI ThreadProc(void* parameter) {
 
     g_msgWndLocal = nullptr;
 
+    UnregisterClass(kUnderlineClass, g_hInstance);
     UnregisterClass(kPopupClass, g_hInstance);
     UnregisterClass(kHeaderClass, g_hInstance);
     UnregisterClass(kMsgClass, g_hInstance);
@@ -4614,6 +4825,8 @@ void LoadSettings() {
     Wh_FreeStringSetting(groupingMode);
 
     g_settings.windowGroups = Wh_GetIntSetting(L"windowGroups");
+    g_settings.windowGroupsUnderline =
+        Wh_GetIntSetting(L"windowGroupsUnderline");
 
 
     g_settings.oldTaskbarOnWin11 = Wh_GetIntSetting(L"oldTaskbarOnWin11");
